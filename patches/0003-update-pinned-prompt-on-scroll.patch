@@ -1,0 +1,171 @@
+From 465288846279062f5f0a7b9b7c67eaa971caf8a4 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 11 Dec 2026 19:24:45 +0300
+Subject: [PATCH] Update the pinned prompt as the agent thread scrolls
+
+---
+ .../src/conversation_view/thread_view.rs      | 115 +++++++++++-------
+ 1 file changed, 68 insertions(+), 47 deletions(-)
+
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 596da954a0..28bb3b5ee6 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -7670,6 +7670,25 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
+ }
+ 
+ impl ThreadView {
++    fn user_message_above_viewport(
++        entries: &[AgentThreadEntry],
++        first_visible_index: usize,
++    ) -> Option<(usize, &acp_thread::UserMessage)> {
++        entries
++            .iter()
++            .take(first_visible_index)
++            .enumerate()
++            .rev()
++            .find_map(|(index, entry)| match entry {
++                AgentThreadEntry::UserMessage(message)
++                    if !message.content.source_blocks().is_empty() =>
++                {
++                    Some((index, message))
++                }
++                _ => None,
++            })
++    }
++
+     fn render_sticky_user_message(
+         message_index: usize,
+         message: &acp_thread::UserMessage,
+@@ -7693,17 +7712,26 @@ impl ThreadView {
+                     .w_full()
+                     .min_w_0()
+                     .when_some(max_content_width, |this, width| this.max_w(width))
++                    .items_start()
++                    // A fixed height keeps the list anchor stable when the pinned message changes.
++                    .h(rems(4.25))
+                     .gap_2()
+                     .px_2()
+-                    .py_1()
++                    .py_2()
+                     .rounded_md()
+-                    .bg(colors.element_background)
++                    .bg(colors.editor_background)
++                    .border_1()
++                    .border_color(colors.border)
++                    .hover(|style| style.border_color(colors.border_focused.opacity(0.8)))
+                     .child(
+-                        Label::new(preview.trim().to_owned())
+-                            .single_line()
++                        div()
+                             .flex_1()
+-                            .size(LabelSize::Small)
+-                            .truncate(),
++                            .min_w_0()
++                            .text_xs()
++                            .line_height(rems(1.))
++                            .line_clamp(3)
++                            .text_ellipsis()
++                            .child(preview.trim().to_owned()),
+                     )
+                     .child(
+                         Icon::new(IconName::ArrowUp)
+@@ -7711,7 +7739,7 @@ impl ThreadView {
+                             .color(Color::Muted),
+                     ),
+             )
+-            .tooltip(Tooltip::text("Jump to Last User Message"))
++            .tooltip(Tooltip::text("Jump to User Message"))
+             .on_click(cx.listener(move |this, _, _, cx| {
+                 this.scroll_to_entry(message_index, cx);
+             }))
+@@ -14356,56 +14384,49 @@ impl Render for ThreadView {
+         let has_messages = self.has_visible_conversation(cx);
+         let list_state = self.list_state.clone();
+ 
+-        let last_user_message = self
+-            .thread
+-            .read(cx)
+-            .entries()
+-            .iter()
+-            .enumerate()
+-            .rev()
+-            .find_map(|(index, entry)| match entry {
+-                AgentThreadEntry::UserMessage(message)
+-                    if !message.content.source_blocks().is_empty() =>
+-                {
+-                    let is_above_viewport = list_state.logical_scroll_top().item_ix > index;
+-                    let preview = is_above_viewport
+-                        .then(|| Self::render_sticky_user_message(index, message, cx));
+-                    Some((index, preview))
+-                }
+-                _ => None,
+-            });
+-
+         let conversation = v_flex()
+             .when(self.resumed_without_history, |this| {
+                 this.child(Self::render_resume_notice(cx))
+             })
+             .map(|this| {
+                 if has_messages {
+-                    let (preview, visibility_check) = match last_user_message {
+-                        Some((index, preview)) => {
+-                            let was_pinned = preview.is_some();
+-                            let list_state = list_state.clone();
+-                            let entity_id = cx.entity_id();
+-                            // List layout can move the scroll anchor when following the tail.
+-                            let visibility_check = gpui::canvas(
+-                                move |_, window, _| {
+-                                    let is_pinned = list_state.logical_scroll_top().item_ix > index;
+-                                    if was_pinned != is_pinned {
+-                                        window.on_next_frame(move |_, cx| cx.notify(entity_id));
+-                                    }
+-                                },
+-                                |_, _, _, _| {},
+-                            )
+-                            .h_0();
+-                            (preview, Some(visibility_check))
+-                        }
+-                        None => (None, None),
+-                    };
++                    let first_visible_index = list_state.logical_scroll_top().item_ix;
++                    let message = Self::user_message_above_viewport(
++                        self.thread.read(cx).entries(),
++                        first_visible_index,
++                    );
++                    let pinned_index = message.map(|(index, _)| index);
++                    let preview = message.map(|(index, message)| {
++                        Self::render_sticky_user_message(index, message, cx)
++                    });
++
++                    let thread = self.thread.clone();
++                    let preview_list_state = list_state.clone();
++                    let entity_id = cx.entity_id();
++                    // List layout can move the scroll anchor when following the tail.
++                    let visibility_check = gpui::canvas(
++                        move |_, window, cx| {
++                            let index = preview_list_state.logical_scroll_top().item_ix;
++                            if first_visible_index != index
++                                && pinned_index
++                                    != Self::user_message_above_viewport(
++                                        thread.read(cx).entries(),
++                                        index,
++                                    )
++                                    .map(|(index, _)| index)
++                            {
++                                window.on_next_frame(move |_, cx| cx.notify(entity_id));
++                            }
++                        },
++                        |_, _, _, _| {},
++                    )
++                    .h_0();
++
+                     this.flex_1()
+                         .size_full()
+                         .children(preview)
+                         .child(self.render_entries(cx))
+-                        .children(visibility_check)
++                        .child(visibility_check)
+                         .vertical_scrollbar_for(&list_state, window, cx)
+                         .into_any()
+                 } else {

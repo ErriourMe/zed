@@ -1,0 +1,124 @@
+From 001096e313a50fd328834c669e051c179d501395 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 11 Dec 2026 18:58:01 +0300
+Subject: [PATCH] Pin the last user message in the agent chat
+
+---
+ .../src/conversation_view/thread_view.rs      | 88 +++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 10b2ba09dc..43b0ba0f7d 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -7670,6 +7670,53 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
+ }
+ 
+ impl ThreadView {
++    fn render_sticky_user_message(
++        message_index: usize,
++        message: &acp_thread::UserMessage,
++        cx: &Context<Self>,
++    ) -> Stateful<Div> {
++        let preview =
++            Self::submission_text_parts(message.content.source_blocks(), " ").collect::<String>();
++        let colors = cx.theme().colors();
++        let max_content_width = AgentSettings::get_global(cx).max_content_width;
++
++        h_flex()
++            .id("sticky-user-message")
++            .w_full()
++            .flex_none()
++            .justify_center()
++            .px_2()
++            .py_1()
++            .cursor_pointer()
++            .child(
++                h_flex()
++                    .w_full()
++                    .min_w_0()
++                    .when_some(max_content_width, |this, width| this.max_w(width))
++                    .gap_2()
++                    .px_2()
++                    .py_1()
++                    .rounded_md()
++                    .bg(colors.element_background)
++                    .child(
++                        Label::new(preview.trim().to_owned())
++                            .single_line()
++                            .flex_1()
++                            .size(LabelSize::Small)
++                            .truncate(),
++                    )
++                    .child(
++                        Icon::new(IconName::ArrowUp)
++                            .size(IconSize::Small)
++                            .color(Color::Muted),
++                    ),
++            )
++            .tooltip(Tooltip::text("Jump to Last User Message"))
++            .on_click(cx.listener(move |this, _, _, cx| {
++                this.scroll_to_entry(message_index, cx);
++            }))
++    }
++
+     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+         let max_content_width = AgentSettings::get_global(cx).max_content_width;
+         let centered_container = move |content: AnyElement| {
+@@ -14280,15 +14327,56 @@ impl Render for ThreadView {
+         let has_messages = self.has_visible_conversation(cx);
+         let list_state = self.list_state.clone();
+ 
++        let last_user_message = self
++            .thread
++            .read(cx)
++            .entries()
++            .iter()
++            .enumerate()
++            .rev()
++            .find_map(|(index, entry)| match entry {
++                AgentThreadEntry::UserMessage(message)
++                    if !message.content.source_blocks().is_empty() =>
++                {
++                    let is_above_viewport = list_state.logical_scroll_top().item_ix > index;
++                    let preview = is_above_viewport
++                        .then(|| Self::render_sticky_user_message(index, message, cx));
++                    Some((index, preview))
++                }
++                _ => None,
++            });
++
+         let conversation = v_flex()
+             .when(self.resumed_without_history, |this| {
+                 this.child(Self::render_resume_notice(cx))
+             })
+             .map(|this| {
+                 if has_messages {
++                    let (preview, visibility_check) = match last_user_message {
++                        Some((index, preview)) => {
++                            let was_pinned = preview.is_some();
++                            let list_state = list_state.clone();
++                            let entity_id = cx.entity_id();
++                            // List layout can move the scroll anchor when following the tail.
++                            let visibility_check = gpui::canvas(
++                                move |_, window, _| {
++                                    let is_pinned = list_state.logical_scroll_top().item_ix > index;
++                                    if was_pinned != is_pinned {
++                                        window.on_next_frame(move |_, cx| cx.notify(entity_id));
++                                    }
++                                },
++                                |_, _, _, _| {},
++                            )
++                            .h_0();
++                            (preview, Some(visibility_check))
++                        }
++                        None => (None, None),
++                    };
+                     this.flex_1()
+                         .size_full()
++                        .children(preview)
+                         .child(self.render_entries(cx))
++                        .children(visibility_check)
+                         .vertical_scrollbar_for(&list_state, window, cx)
+                         .into_any()
+                 } else {

@@ -1,0 +1,107 @@
+From 427d148d9fe997226c91682a51491446993ed155 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 11 Dec 2026 19:01:54 +0300
+Subject: [PATCH] Pin unanswered agent questions above the composer
+
+---
+ .../src/conversation_view/thread_view.rs      | 60 ++++++++++++++-----
+ 1 file changed, 45 insertions(+), 15 deletions(-)
+
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 43b0ba0f7d..596da954a0 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -8058,19 +8058,10 @@ impl ThreadView {
+                 let thread = self.thread.read(cx);
+                 if let Some((_, elicitation)) = thread.elicitation(elicitation_id)
+                     && should_render_elicitation(elicitation)
++                    && !Self::is_pending_question(elicitation)
+                 {
+-                    let elicitation = self.render_elicitation(entry_ix, elicitation, window, cx);
+-
+-                    if let Some(handle) = self
+-                        .entry_view_state
+-                        .read(cx)
+-                        .entry(entry_ix)
+-                        .and_then(|entry| entry.focus_handle(cx))
+-                    {
+-                        elicitation.track_focus(&handle).into_any()
+-                    } else {
+-                        elicitation.into_any()
+-                    }
++                    self.render_elicitation(entry_ix, elicitation, cx)
++                        .into_any()
+                 } else {
+                     Empty.into_any()
+                 }
+@@ -8243,21 +8234,59 @@ impl ThreadView {
+         }
+     }
+ 
++    fn is_pending_question(elicitation: &Elicitation) -> bool {
++        matches!(elicitation.status, ElicitationStatus::Pending { .. })
++            && matches!(elicitation.request.mode, acp_v2::ElicitationMode::Form(_))
++    }
++
++    fn render_pending_questions(
++        &self,
++        window: &Window,
++        cx: &Context<Self>,
++    ) -> Option<Stateful<Div>> {
++        let thread = self.thread.read(cx);
++        let mut questions = thread.entries().iter().filter_map(|entry| {
++            let AgentThreadEntry::Elicitation(id) = entry else {
++                return None;
++            };
++            let (index, elicitation) = thread.elicitation(id)?;
++            Self::is_pending_question(elicitation)
++                .then(|| self.render_elicitation(index, elicitation, cx))
++        });
++        let first = questions.next()?;
++
++        Some(
++            v_flex()
++                .id("pending-agent-questions")
++                .w_full()
++                .flex_none()
++                .max_h(window.viewport_size().height * 0.4)
++                .overflow_y_scroll()
++                .child(first)
++                .children(questions),
++        )
++    }
++
+     fn render_elicitation(
+         &self,
+-        entry_ix: usize,
++        entry_index: usize,
+         elicitation: &Elicitation,
+-        _window: &Window,
+         cx: &Context<Self>,
+     ) -> Div {
++        let focus_handle = self
++            .entry_view_state
++            .read(cx)
++            .entry(entry_index)
++            .and_then(|entry| entry.focus_handle(cx));
+         ElicitationCard::new(
+-            entry_ix,
++            entry_index,
+             elicitation,
+             self.agent_display_name.clone(),
+             self.elicitation_form_states.get(&elicitation.id),
+             self.elicitation_card_handlers(cx),
+         )
+         .render(cx)
++        .when_some(focus_handle, |card, handle| card.track_focus(&handle))
+     }
+ 
+     fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
+@@ -14734,6 +14763,7 @@ impl Render for ThreadView {
+             )
+             .children(self.render_token_limit_callout(cx))
+             .children(self.render_request_elicitations(cx))
++            .children(self.render_pending_questions(window, cx))
+             .child(self.render_message_editor(window, cx))
+     }
+ }
