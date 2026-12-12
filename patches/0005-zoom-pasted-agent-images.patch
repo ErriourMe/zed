@@ -1,0 +1,101 @@
+From 38340398579364b84822a48a34d83f49d9c9930e Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sat, 12 Dec 2026 10:07:03 +0300
+Subject: [PATCH] Zoom pasted agent images with the mouse wheel
+
+---
+ crates/agent_ui/src/ui/mention_crease.rs | 53 ++++++++++++++++++++----
+ 1 file changed, 45 insertions(+), 8 deletions(-)
+
+diff --git a/crates/agent_ui/src/ui/mention_crease.rs b/crates/agent_ui/src/ui/mention_crease.rs
+index 1511dbaffd..bc8cf3484a 100644
+--- a/crates/agent_ui/src/ui/mention_crease.rs
++++ b/crates/agent_ui/src/ui/mention_crease.rs
+@@ -6,7 +6,7 @@ use editor::Editor;
+ use futures::future::Shared;
+ use gpui::{
+     Animation, AnimationExt, AnyView, Context, EventEmitter, FocusHandle, Focusable, Image,
+-    IntoElement, Task, TaskExt, WeakEntity, Window, pulsating_between,
++    IntoElement, ScrollDelta, ScrollEvent, Task, TaskExt, WeakEntity, Window, pulsating_between,
+ };
+ use language::Buffer;
+ use rope::Point;
+@@ -196,6 +196,7 @@ fn open_pasted_image(
+                             focus_handle: cx.focus_handle(),
+                             label,
+                             image,
++                            zoom: 1.0,
+                         }
+                     });
+                     if !workspace.add_item_to_center(Box::new(item), window, cx) {
+@@ -212,6 +213,21 @@ struct PastedImageView {
+     focus_handle: FocusHandle,
+     label: SharedString,
+     image: Arc<Image>,
++    zoom: f32,
++}
++
++impl PastedImageView {
++    fn zoom_on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
++        let steps = match event.delta {
++            ScrollDelta::Lines(lines) => lines.y,
++            ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 40.0,
++        };
++        let zoom = (self.zoom * 1.2_f32.powf(steps)).clamp(0.125, 16.0);
++        if zoom != self.zoom {
++            self.zoom = zoom;
++            cx.notify();
++        }
++    }
+ }
+ 
+ impl EventEmitter<()> for PastedImageView {}
+@@ -235,12 +251,20 @@ impl Item for PastedImageView {
+ }
+ 
+ impl Render for PastedImageView {
+-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+-        div()
+-            .track_focus(&self.focus_handle)
+-            .size_full()
+-            .bg(cx.theme().colors().editor_background)
+-            .child(gpui::img(self.image.clone()).size_full().with_fallback(|| {
++    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let render_image = self.image.clone().use_render_image(window, cx);
++        let image = if let Some(render_image) = render_image {
++            let size = render_image.size(0);
++            let scaled_width = Pixels::from(u32::from(size.width)) * self.zoom;
++            let scaled_height = Pixels::from(u32::from(size.height)) * self.zoom;
++            gpui::img(render_image)
++                .flex_shrink_0()
++                .w(scaled_width)
++                .h(scaled_height)
++                .max_w(relative(self.zoom))
++                .max_h(relative(self.zoom))
++        } else {
++            gpui::img(self.image.clone()).size_full().with_fallback(|| {
+                 div()
+                     .flex()
+                     .items_center()
+@@ -248,7 +272,20 @@ impl Render for PastedImageView {
+                     .size_full()
+                     .child("Could not display image")
+                     .into_any_element()
+-            }))
++            })
++        };
++
++        div()
++            .id("pasted-image-view")
++            .track_focus(&self.focus_handle)
++            .size_full()
++            .flex()
++            .items_center()
++            .justify_center()
++            .overflow_hidden()
++            .bg(cx.theme().colors().editor_background)
++            .on_scroll(cx.listener(Self::zoom_on_scroll))
++            .child(image)
+     }
+ }
+ 

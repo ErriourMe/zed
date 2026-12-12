@@ -1,0 +1,669 @@
+From e7943d0e320477b49cc8d6eef83604bb770dc4aa Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sat, 12 Dec 2026 10:12:06 +0300
+Subject: [PATCH] Pin threads from the sidebar context menu
+
+---
+ crates/agent_ui/src/agent_panel.rs           |  3 +
+ crates/agent_ui/src/conversation_view.rs     |  2 +
+ crates/agent_ui/src/thread_import.rs         |  1 +
+ crates/agent_ui/src/thread_metadata_store.rs | 89 +++++++++++++++++---
+ crates/agent_ui/src/threads_archive_view.rs  |  1 +
+ crates/sidebar/src/sidebar.rs                | 34 +++++---
+ crates/sidebar/src/sidebar_tests.rs          | 29 +++++++
+ crates/ui/src/components/ai/thread_item.rs   | 14 +++
+ 8 files changed, 149 insertions(+), 24 deletions(-)
+
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index e6507066d9..47fa8619f0 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -8393,6 +8393,7 @@ mod tests {
+                         worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                         remote_connection: None,
+                         archived: false,
++                        pinned: false,
+                     },
+                     cx,
+                 );
+@@ -11878,6 +11879,7 @@ mod tests {
+                         worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                         remote_connection: None,
+                         archived: false,
++                        pinned: false,
+                     },
+                     cx,
+                 );
+@@ -12002,6 +12004,7 @@ mod tests {
+                         worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                         remote_connection: None,
+                         archived: false,
++                        pinned: false,
+                     },
+                     cx,
+                 );
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 710f3df42c..b1eb54ff58 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -8718,6 +8718,7 @@ pub(crate) mod tests {
+                             worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                             remote_connection: None,
+                             archived: false,
++                            pinned: false,
+                         },
+                         cx,
+                     );
+@@ -9234,6 +9235,7 @@ pub(crate) mod tests {
+                         worktree_paths: WorktreePaths::from_folder_paths(&PathList::default()),
+                         remote_connection: None,
+                         archived: false,
++                        pinned: false,
+                     },
+                     cx,
+                 );
+diff --git a/crates/agent_ui/src/thread_import.rs b/crates/agent_ui/src/thread_import.rs
+index cc1192727d..3f9a94a8c7 100644
+--- a/crates/agent_ui/src/thread_import.rs
++++ b/crates/agent_ui/src/thread_import.rs
+@@ -882,6 +882,7 @@ fn collect_importable_threads(
+                 worktree_paths: WorktreePaths::from_folder_paths(&folder_paths),
+                 remote_connection: remote_connection.clone(),
+                 archived: true,
++                pinned: false,
+             });
+         }
+     }
+diff --git a/crates/agent_ui/src/thread_metadata_store.rs b/crates/agent_ui/src/thread_metadata_store.rs
+index 628b2c1664..a02621dbb3 100644
+--- a/crates/agent_ui/src/thread_metadata_store.rs
++++ b/crates/agent_ui/src/thread_metadata_store.rs
+@@ -68,13 +68,15 @@ const THREAD_ID_MIGRATION_KEY: &str = "thread-metadata-thread-id-backfill";
+ pub(crate) fn list_thread_metadata_from_connection(
+     connection: &db::sqlez::connection::Connection,
+ ) -> anyhow::Result<Vec<ThreadMetadata>> {
+-    match connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY) {
+-        Ok(mut list_thread_metadata) => list_thread_metadata(),
+-        // Thread import reads the database of another release channel, whose migrations may not have added `delta_clones` yet.
+-        Err(_) => connection
+-            .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)?(
+-        ),
+-    }
++    // A database from another release channel may lack the newest columns.
++    connection
++        .select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY)
++        .or_else(|_| {
++            connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_PINNED)
++        })
++        .or_else(|_| {
++            connection.select::<ThreadMetadata>(ThreadMetadataDb::LIST_QUERY_WITHOUT_DELTA_CLONES)
++        })?()
+ }
+ 
+ /// Run the `ThreadMetadataDb` migrations on a raw connection.
+@@ -149,6 +151,7 @@ fn migrate_thread_metadata(cx: &mut App) -> Task<anyhow::Result<()>> {
+                         worktree_paths: WorktreePaths::from_folder_paths(&entry.folder_paths),
+                         remote_connection: None,
+                         archived: true,
++                        pinned: false,
+                     })
+                 })
+                 .collect::<Vec<_>>()
+@@ -363,6 +366,7 @@ pub struct ThreadMetadata {
+     pub worktree_paths: WorktreePaths,
+     pub remote_connection: Option<RemoteConnectionOptions>,
+     pub archived: bool,
++    pub pinned: bool,
+ }
+ 
+ impl ThreadMetadata {
+@@ -1325,6 +1329,20 @@ impl ThreadMetadataStore {
+         cx.background_spawn(async move { db.get_all_archived_branch_names() })
+     }
+ 
++    pub fn set_pinned(&mut self, thread_id: ThreadId, pinned: bool, cx: &mut Context<Self>) {
++        if let Some(thread) = self.entry(thread_id)
++            && thread.pinned != pinned
++        {
++            self.save(
++                ThreadMetadata {
++                    pinned,
++                    ..thread.clone()
++                },
++                cx,
++            );
++        }
++    }
++
+     fn update_archived(&mut self, thread_id: ThreadId, archived: bool, cx: &mut Context<Self>) {
+         if let Some(thread) = self.threads.get(&thread_id) {
+             self.save_internal(ThreadMetadata {
+@@ -1552,6 +1570,7 @@ impl ThreadMetadataStore {
+             worktree_paths,
+             remote_connection,
+             archived,
++            pinned: existing_thread.is_some_and(|thread| thread.pinned),
+         };
+ 
+         self.save(metadata, cx);
+@@ -1674,6 +1693,7 @@ impl Domain for ThreadMetadataDb {
+         sql!(
+             ALTER TABLE sidebar_threads ADD COLUMN delta_clones TEXT;
+         ),
++        sql!(ALTER TABLE sidebar_threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0),
+     ];
+ }
+ 
+@@ -1690,13 +1710,19 @@ impl ThreadMetadataDb {
+ 
+     const LIST_QUERY: &str = "SELECT thread_id, session_id, agent_id, title, updated_at, \
+         created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, \
+-        main_worktree_paths_order, remote_connection, title_override, delta_clones \
++        main_worktree_paths_order, remote_connection, title_override, delta_clones, pinned \
++        FROM sidebar_threads \
++        ORDER BY updated_at DESC";
++
++    const LIST_QUERY_WITHOUT_PINNED: &str = "SELECT thread_id, session_id, agent_id, title, updated_at, \
++        created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, \
++        main_worktree_paths_order, remote_connection, title_override, delta_clones, 0 \
+         FROM sidebar_threads \
+         ORDER BY updated_at DESC";
+ 
+     const LIST_QUERY_WITHOUT_DELTA_CLONES: &str = "SELECT thread_id, session_id, agent_id, \
+         title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, \
+-        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL \
++        main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, NULL, 0 \
+         FROM sidebar_threads \
+         ORDER BY updated_at DESC";
+ 
+@@ -1750,10 +1776,11 @@ impl ThreadMetadataDb {
+         let delta_clones = row.worktree_paths.serialized_delta_clones();
+         let thread_id = row.thread_id;
+         let archived = row.archived;
++        let pinned = row.pinned;
+ 
+         self.write(move |conn| {
+-            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones) \
+-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
++            let sql = "INSERT INTO sidebar_threads(thread_id, session_id, agent_id, title, updated_at, created_at, interacted_at, folder_paths, folder_paths_order, archived, main_worktree_paths, main_worktree_paths_order, remote_connection, title_override, delta_clones, pinned) \
++                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                        ON CONFLICT(thread_id) DO UPDATE SET \
+                            session_id = excluded.session_id, \
+                            agent_id = excluded.agent_id, \
+@@ -1768,7 +1795,8 @@ impl ThreadMetadataDb {
+                            main_worktree_paths_order = excluded.main_worktree_paths_order, \
+                            remote_connection = excluded.remote_connection, \
+                            title_override = excluded.title_override, \
+-                           delta_clones = excluded.delta_clones";
++                           delta_clones = excluded.delta_clones, \
++                           pinned = excluded.pinned";
+             let mut stmt = Statement::prepare(conn, sql)?;
+             let mut i = stmt.bind(&thread_id, 1)?;
+             i = stmt.bind(&session_id, i)?;
+@@ -1784,7 +1812,8 @@ impl ThreadMetadataDb {
+             i = stmt.bind(&main_worktree_paths_order, i)?;
+             i = stmt.bind(&remote_connection, i)?;
+             i = stmt.bind(&title_override, i)?;
+-            stmt.bind(&delta_clones, i)?;
++            i = stmt.bind(&delta_clones, i)?;
++            stmt.bind(&pinned, i)?;
+             stmt.exec()
+         })
+         .await
+@@ -1943,6 +1972,7 @@ impl Column for ThreadMetadata {
+             Column::column(statement, next)?;
+         let (title_override, next): (Option<String>, i32) = Column::column(statement, next)?;
+         let (delta_clones, next): (Option<String>, i32) = Column::column(statement, next)?;
++        let (pinned, next): (bool, i32) = Column::column(statement, next)?;
+ 
+         let agent_id = agent_id
+             .map(|id| AgentId::new(id))
+@@ -1996,6 +2026,7 @@ impl Column for ThreadMetadata {
+                 worktree_paths,
+                 remote_connection,
+                 archived,
++                pinned,
+             },
+             next,
+         ))
+@@ -2075,6 +2106,7 @@ mod tests {
+         ThreadMetadata {
+             thread_id: ThreadId::new(),
+             archived: false,
++            pinned: false,
+             session_id: Some(acp::SessionId::new(session_id)),
+             agent_id: agent::ZED_AGENT_ID.clone(),
+             title: if title.is_empty() {
+@@ -2428,6 +2460,7 @@ mod tests {
+             worktree_paths: WorktreePaths::from_folder_paths(&second_paths),
+             remote_connection: None,
+             archived: false,
++            pinned: false,
+         };
+ 
+         cx.update(|cx| {
+@@ -2513,6 +2546,7 @@ mod tests {
+             worktree_paths: WorktreePaths::from_folder_paths(&project_a_paths),
+             remote_connection: None,
+             archived: false,
++            pinned: false,
+         };
+ 
+         cx.update(|cx| {
+@@ -2639,6 +2673,7 @@ mod tests {
+             worktree_paths: WorktreePaths::from_folder_paths(&project_paths),
+             remote_connection: None,
+             archived: false,
++            pinned: false,
+         };
+ 
+         cx.update(|cx| {
+@@ -3374,6 +3409,7 @@ mod tests {
+         let local_linked_thread = ThreadMetadata {
+             thread_id: ThreadId::new(),
+             archived: false,
++            pinned: false,
+             session_id: Some(acp::SessionId::new("local-linked")),
+             agent_id: agent::ZED_AGENT_ID.clone(),
+             title: Some("Local Linked".into()),
+@@ -3388,6 +3424,7 @@ mod tests {
+         let remote_linked_thread = ThreadMetadata {
+             thread_id: ThreadId::new(),
+             archived: false,
++            pinned: false,
+             session_id: Some(acp::SessionId::new("remote-linked")),
+             agent_id: agent::ZED_AGENT_ID.clone(),
+             title: Some("Remote Linked".into()),
+@@ -3507,6 +3544,32 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    async fn test_pin_and_unpin_persist_across_reload(cx: &mut TestAppContext) {
++        init_test(cx);
++
++        let paths = PathList::new(&[Path::new("/project-a")]);
++        let updated_at = Utc::now();
++        let metadata = make_metadata("session-1", "Thread 1", updated_at, paths);
++        let thread_id = metadata.thread_id;
++        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
++        store.update(cx, |store, cx| store.save(metadata, cx));
++        cx.run_until_parked();
++
++        for pinned in [true, false] {
++            store.update(cx, |store, cx| store.set_pinned(thread_id, pinned, cx));
++            cx.run_until_parked();
++            store.update(cx, |store, cx| store.reload(cx)).await;
++            store.read_with(cx, |store, _| {
++                let thread = store
++                    .entry(thread_id)
++                    .expect("thread should exist after reload");
++                assert_eq!(thread.pinned, pinned);
++                assert_eq!(thread.updated_at, updated_at);
++            });
++        }
++    }
++
+     #[gpui::test]
+     async fn test_archived_flag_persists_across_reload(cx: &mut TestAppContext) {
+         init_test(cx);
+diff --git a/crates/agent_ui/src/threads_archive_view.rs b/crates/agent_ui/src/threads_archive_view.rs
+index 1732ae50e1..31eb4b5851 100644
+--- a/crates/agent_ui/src/threads_archive_view.rs
++++ b/crates/agent_ui/src/threads_archive_view.rs
+@@ -2053,6 +2053,7 @@ mod tests {
+             worktree_paths: Default::default(),
+             remote_connection: None,
+             archived: false,
++            pinned: false,
+         };
+         cx.update(|cx| {
+             ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx))
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index 3fd7a9b071..6e9e4304bc 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -6117,7 +6117,10 @@ impl Sidebar {
+             .into_iter()
+             .map(ListEntry::Terminal)
+             .chain(threads.into_iter().map(ListEntry::Thread))
+-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
++            .sorted_by_key(|entry| {
++                let pinned = matches!(entry, ListEntry::Thread(thread) if thread.metadata.pinned);
++                std::cmp::Reverse((pinned, display_time(entry)))
++            });
+ 
+         for entry in row_entries {
+             if let ListEntry::Thread(thread) = &entry {
+@@ -6601,6 +6604,7 @@ impl Sidebar {
+             })
+             .worktrees(worktrees)
+             .timestamp(timestamp)
++            .pinned(thread.metadata.pinned)
+             .highlight_positions(thread.highlight_positions.to_vec())
+             .title_generating(title_generating)
+             .notified(has_notification)
+@@ -6780,6 +6784,7 @@ impl Sidebar {
+                 let thread_id = thread.metadata.thread_id;
+                 let markdown_title = Some(thread.metadata.display_title());
+                 let rename_title = title;
++                let pinned = thread.metadata.pinned;
+                 move |_window, cx| {
+                     let session_id = session_id.clone();
+                     let sidebar = sidebar.clone();
+@@ -6867,16 +6872,23 @@ impl Sidebar {
+                             });
+                         }
+ 
+-                        menu.separator().entry("Archive Thread", None, {
+-                            let session_id = session_id.clone();
+-                            move |window, cx| {
+-                                sidebar
+-                                    .update(cx, |sidebar, cx| {
+-                                        sidebar.archive_thread(&session_id, window, cx);
+-                                    })
+-                                    .ok();
+-                            }
+-                        })
++                        let pin_label = if pinned { "Unpin Thread" } else { "Pin Thread" };
++                        menu.separator()
++                            .entry(pin_label, None, move |_, cx| {
++                                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
++                                    store.set_pinned(thread_id, !pinned, cx);
++                                });
++                            })
++                            .entry("Archive Thread", None, {
++                                let session_id = session_id.clone();
++                                move |window, cx| {
++                                    sidebar
++                                        .update(cx, |sidebar, cx| {
++                                            sidebar.archive_thread(&session_id, window, cx);
++                                        })
++                                        .ok();
++                                }
++                            })
+                     })
+                 }
+             })
+diff --git a/crates/sidebar/src/sidebar_tests.rs b/crates/sidebar/src/sidebar_tests.rs
+index 77b61d9700..29190abf36 100644
+--- a/crates/sidebar/src/sidebar_tests.rs
++++ b/crates/sidebar/src/sidebar_tests.rs
+@@ -1262,6 +1262,7 @@ fn save_thread_metadata(
+             interacted_at,
+             worktree_paths,
+             archived: false,
++            pinned: false,
+             remote_connection,
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+@@ -1314,6 +1315,7 @@ fn save_thread_metadata_with_worktree_paths(
+         interacted_at: None,
+         worktree_paths,
+         archived: false,
++        pinned: false,
+         remote_connection: None,
+     };
+     cx.update(|cx| {
+@@ -1341,6 +1343,7 @@ fn save_draft_metadata_with_main_paths(
+         interacted_at: None,
+         worktree_paths: WorktreePaths::from_path_lists(main_worktree_paths, folder_paths).unwrap(),
+         archived: false,
++        pinned: false,
+         remote_connection: None,
+     };
+     cx.update(|cx| {
+@@ -2405,6 +2408,7 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
+                 created_at: Some(Utc::now()),
+                 interacted_at: None,
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             icon: IconName::ZedAgent,
+@@ -2497,6 +2501,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
+                     created_at: Some(Utc::now()),
+                     interacted_at: None,
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 icon: IconName::ZedAgent,
+@@ -2524,6 +2529,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
+                     created_at: Some(Utc::now()),
+                     interacted_at: None,
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 icon: IconName::ZedAgent,
+@@ -2551,6 +2557,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
+                     created_at: Some(Utc::now()),
+                     interacted_at: None,
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 icon: IconName::ZedAgent,
+@@ -2579,6 +2586,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
+                     created_at: Some(Utc::now()),
+                     interacted_at: None,
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 icon: IconName::ZedAgent,
+@@ -2607,6 +2615,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
+                     created_at: Some(Utc::now()),
+                     interacted_at: None,
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 icon: IconName::ZedAgent,
+@@ -9993,6 +10002,7 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
+                     interacted_at: None,
+                     worktree_paths: WorktreePaths::from_folder_paths(&folder_paths),
+                     archived: false,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 cx,
+@@ -10076,6 +10086,7 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
+                     "/project-b",
+                 )])),
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             window,
+@@ -10146,6 +10157,7 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
+                     std::path::PathBuf::from("/project-b"),
+                 ])),
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             window,
+@@ -10212,6 +10224,7 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
+                 interacted_at: None,
+                 worktree_paths: WorktreePaths::default(),
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             window,
+@@ -10270,6 +10283,7 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut
+                 interacted_at: None,
+                 worktree_paths: WorktreePaths::from_folder_paths(&path_list_b),
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             window,
+@@ -10329,6 +10343,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
+                     "/project-b",
+                 )])),
+                 archived: false,
++                pinned: false,
+                 remote_connection: None,
+             },
+             window,
+@@ -10408,6 +10423,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
+             "/project-b",
+         )])),
+         archived: false,
++        pinned: false,
+         remote_connection: None,
+     };
+     seed_thread_metadata(metadata.clone(), cx_a);
+@@ -10491,6 +10507,7 @@ async fn test_activate_archived_thread_prefers_current_window_for_matching_paths
+             "/project-a",
+         )])),
+         archived: false,
++        pinned: false,
+         remote_connection: None,
+     };
+     seed_thread_metadata(metadata.clone(), cx_a);
+@@ -10822,6 +10839,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
+                 "/remote/project",
+             )])),
+             archived: false,
++            pinned: false,
+             remote_connection: Some(remote_host),
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+@@ -11476,6 +11494,7 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
+                 "/wt-feature-a",
+             )])),
+             archived: false,
++            pinned: false,
+             remote_connection: Some(remote_host),
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+@@ -12398,6 +12417,7 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
+                     interacted_at: None,
+                     worktree_paths: WorktreePaths::from_folder_paths(&path_list_b),
+                     archived: true,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 cx,
+@@ -12491,6 +12511,7 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
+                     interacted_at: None,
+                     worktree_paths: WorktreePaths::from_folder_paths(&path_list_b),
+                     archived: true,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 cx,
+@@ -12718,6 +12739,7 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
+                         PathBuf::from("/project-b"),
+                     ])),
+                     archived: true,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 cx,
+@@ -13733,6 +13755,7 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
+                     )
+                     .expect("main and folder paths should be well-formed"),
+                     archived: true,
++                    pinned: false,
+                     remote_connection: None,
+                 },
+                 cx,
+@@ -14280,6 +14303,7 @@ async fn test_legacy_thread_with_canonical_path_opens_main_repo_workspace(cx: &m
+                 "/project",
+             )])),
+             archived: false,
++            pinned: false,
+             remote_connection: None,
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+@@ -15667,6 +15691,7 @@ mod property_test {
+             interacted_at: None,
+             worktree_paths: WorktreePaths::from_path_lists(main_worktree_paths, path_list).unwrap(),
+             archived: false,
++            pinned: false,
+             remote_connection: None,
+         };
+         cx.update(|_, cx| {
+@@ -15739,6 +15764,7 @@ mod property_test {
+                         interacted_at: None,
+                         worktree_paths: project.read(cx).worktree_paths(cx),
+                         archived: false,
++                        pinned: false,
+                         remote_connection: project.read(cx).remote_connection_options(cx).cloned(),
+                     });
+                     cx.update(|_, cx| {
+@@ -16609,6 +16635,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
+             )
+             .unwrap(),
+             archived: false,
++            pinned: false,
+             remote_connection,
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+@@ -17695,6 +17722,7 @@ async fn test_remote_archive_thread_with_active_connection(
+             )
+             .unwrap(),
+             archived: false,
++            pinned: false,
+             remote_connection,
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+@@ -17836,6 +17864,7 @@ async fn test_remote_linked_worktree_workspace_to_remove_uses_remote_connection(
+             )
+             .unwrap(),
+             archived: false,
++            pinned: false,
+             remote_connection: Some(remote_connection.clone()),
+         };
+         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
+diff --git a/crates/ui/src/components/ai/thread_item.rs b/crates/ui/src/components/ai/thread_item.rs
+index 9a70b32f7a..620e7ff9f9 100644
+--- a/crates/ui/src/components/ai/thread_item.rs
++++ b/crates/ui/src/components/ai/thread_item.rs
+@@ -60,6 +60,7 @@ pub struct ThreadItem {
+     project_name: Option<SharedString>,
+     worktrees: Vec<ThreadItemWorktreeInfo>,
+     archived: bool,
++    pinned: bool,
+     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
+     action_slot: Option<AnyElement>,
+@@ -94,6 +95,7 @@ impl ThreadItem {
+             project_name: None,
+             worktrees: Vec::new(),
+             archived: false,
++            pinned: false,
+             on_click: None,
+             on_hover: Box::new(|_, _, _| {}),
+             action_slot: None,
+@@ -101,6 +103,11 @@ impl ThreadItem {
+         }
+     }
+ 
++    pub fn pinned(mut self, pinned: bool) -> Self {
++        self.pinned = pinned;
++        self
++    }
++
+     pub fn timestamp(mut self, timestamp: impl Into<SharedString>) -> Self {
+         self.timestamp = timestamp.into();
+         self
+@@ -453,6 +460,13 @@ impl RenderOnce for ThreadItem {
+                             .flex_1()
+                             .gap_1p5()
+                             .child(icon)
++                            .when(self.pinned, |this| {
++                                this.child(
++                                    Icon::new(IconName::Pin)
++                                        .size(IconSize::XSmall)
++                                        .color(Color::Muted),
++                                )
++                            })
+                             .child(title_label),
+                     )
+                     .when(self.is_truncated && opaque_window, |this| {

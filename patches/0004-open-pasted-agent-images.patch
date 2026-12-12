@@ -1,0 +1,224 @@
+From bef11ffa17d42bb545af7566a13e66f335f123ac Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Fri, 11 Dec 2026 22:26:50 +0300
+Subject: [PATCH] Open pasted agent images in editor tabs
+
+---
+ crates/agent_ui/src/mention_set.rs       |  16 +---
+ crates/agent_ui/src/ui/mention_crease.rs | 110 +++++++++++++++++++++--
+ 2 files changed, 109 insertions(+), 17 deletions(-)
+
+diff --git a/crates/agent_ui/src/mention_set.rs b/crates/agent_ui/src/mention_set.rs
+index 29eb9eb5ec..8748b31b41 100644
+--- a/crates/agent_ui/src/mention_set.rs
++++ b/crates/agent_ui/src/mention_set.rs
+@@ -1032,8 +1032,8 @@ pub(crate) async fn insert_images_as_context(
+                 name.clone(),
+                 IconName::Image.path().into(),
+                 None,
+-                None,
+-                None,
++                Some(mention_uri.clone()),
++                Some(workspace.clone()),
+                 Some(Task::ready(Ok(image.clone())).shared()),
+                 editor.clone(),
+                 window,
+@@ -1061,15 +1061,7 @@ pub(crate) async fn insert_images_as_context(
+             .shared();
+ 
+         mention_set.update(cx, |mention_set, cx| {
+-            mention_set.insert_mention(
+-                crease_id,
+-                MentionUri::PastedImage {
+-                    name: name.to_string(),
+-                },
+-                task.clone(),
+-                crease_entity,
+-                cx,
+-            )
++            mention_set.insert_mention(crease_id, mention_uri, task.clone(), crease_entity, cx)
+         });
+ 
+         if task
+@@ -1454,7 +1446,7 @@ impl Render for LoadingContext {
+                 this.tooltip(tooltip_text)
+             })
+             .when_some(self.image.clone(), |this, image_task| {
+-                this.image_preview(move |_, cx| {
++                this.image_preview(image_task.clone(), move |_, cx| {
+                     let image = image_task.peek().cloned().transpose().ok().flatten();
+                     let image_task = image_task.clone();
+                     cx.new::<ImageHover>(|cx| ImageHover {
+diff --git a/crates/agent_ui/src/ui/mention_crease.rs b/crates/agent_ui/src/ui/mention_crease.rs
+index 7b107cfb97..1511dbaffd 100644
+--- a/crates/agent_ui/src/ui/mention_crease.rs
++++ b/crates/agent_ui/src/ui/mention_crease.rs
+@@ -1,18 +1,19 @@
+-use std::{borrow::Cow, path::PathBuf, time::Duration};
++use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
+ 
+ use acp_thread::MentionUri;
+ use agent_client_protocol::v2::schema as acp;
+ use editor::Editor;
++use futures::future::Shared;
+ use gpui::{
+-    Animation, AnimationExt, AnyView, Context, IntoElement, TaskExt, WeakEntity, Window,
+-    pulsating_between,
++    Animation, AnimationExt, AnyView, Context, EventEmitter, FocusHandle, Focusable, Image,
++    IntoElement, Task, TaskExt, WeakEntity, Window, pulsating_between,
+ };
+ use language::Buffer;
+ use rope::Point;
+ use settings::Settings;
+ use theme_settings::ThemeSettings;
+ use ui::{ButtonLike, TintColor, Tooltip, prelude::*, utils::replace_control_characters};
+-use workspace::{OpenOptions, Workspace};
++use workspace::{OpenOptions, Workspace, item::Item, notifications::NotifyResultExt as _};
+ 
+ use crate::open_abs_path_at_point;
+ 
+@@ -26,6 +27,7 @@ pub struct MentionCrease {
+     is_toggled: bool,
+     is_loading: bool,
+     tooltip: Option<SharedString>,
++    image: Option<Shared<Task<Result<Arc<Image>, String>>>>,
+     image_preview: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
+ }
+ 
+@@ -48,6 +50,7 @@ impl MentionCrease {
+             is_toggled: false,
+             is_loading: false,
+             tooltip: None,
++            image: None,
+             image_preview: None,
+         }
+     }
+@@ -79,8 +82,10 @@ impl MentionCrease {
+ 
+     pub fn image_preview(
+         mut self,
++        image: Shared<Task<Result<Arc<Image>, String>>>,
+         builder: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+     ) -> Self {
++        self.image = Some(image);
+         self.image_preview = Some(Box::new(builder));
+         self
+     }
+@@ -94,6 +99,8 @@ impl RenderOnce for MentionCrease {
+         let is_loading = self.is_loading;
+         let tooltip = self.tooltip;
+         let image_preview = self.image_preview;
++        let image = self.image;
++        let label = self.label.clone();
+ 
+         let button_height = DefiniteLength::Absolute(AbsoluteLength::Pixels(
+             px(window.line_height().into()) - px(1.),
+@@ -109,7 +116,13 @@ impl RenderOnce for MentionCrease {
+                 self.mention_uri.clone().zip(self.workspace.clone()),
+                 |this, (mention_uri, workspace)| {
+                     this.on_click(move |_event, window, cx| {
+-                        open_mention_uri(mention_uri.clone(), &workspace, window, cx);
++                        if let (MentionUri::PastedImage { .. }, Some(image)) =
++                            (&mention_uri, &image)
++                        {
++                            open_pasted_image(image.clone(), label.clone(), &workspace, window, cx);
++                        } else {
++                            open_mention_uri(mention_uri.clone(), &workspace, window, cx);
++                        }
+                     })
+                 },
+             )
+@@ -152,6 +165,93 @@ impl RenderOnce for MentionCrease {
+     }
+ }
+ 
++fn open_pasted_image(
++    image: Shared<Task<Result<Arc<Image>, String>>>,
++    label: SharedString,
++    workspace: &WeakEntity<Workspace>,
++    window: &mut Window,
++    cx: &mut App,
++) {
++    let workspace = workspace.clone();
++    window
++        .spawn(cx, async move |cx| {
++            let image = image.await;
++            workspace.update_in(cx, |workspace, window, cx| {
++                let Some(image) = image.notify_err(workspace, cx) else {
++                    return;
++                };
++                let existing = workspace
++                    .items_of_type::<PastedImageView>(cx)
++                    .find(|item| Arc::ptr_eq(&item.read(cx).image, &image));
++                if let Some(existing) = existing {
++                    workspace.activate_item(&existing, true, true, window, cx);
++                } else {
++                    let item = cx.new(|cx| {
++                        image.claim_asset(cx);
++                        cx.on_release(|view: &mut PastedImageView, cx| {
++                            view.image.clone().release_asset(cx);
++                        })
++                        .detach();
++                        PastedImageView {
++                            focus_handle: cx.focus_handle(),
++                            label,
++                            image,
++                        }
++                    });
++                    if !workspace.add_item_to_center(Box::new(item), window, cx) {
++                        workspace
++                            .show_error("Could not open image in the editor pane".to_string(), cx);
++                    }
++                }
++            })
++        })
++        .detach_and_log_err(cx);
++}
++
++struct PastedImageView {
++    focus_handle: FocusHandle,
++    label: SharedString,
++    image: Arc<Image>,
++}
++
++impl EventEmitter<()> for PastedImageView {}
++
++impl Focusable for PastedImageView {
++    fn focus_handle(&self, _: &App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl Item for PastedImageView {
++    type Event = ();
++
++    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
++        self.label.clone()
++    }
++
++    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
++        Some(Icon::new(IconName::Image))
++    }
++}
++
++impl Render for PastedImageView {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        div()
++            .track_focus(&self.focus_handle)
++            .size_full()
++            .bg(cx.theme().colors().editor_background)
++            .child(gpui::img(self.image.clone()).size_full().with_fallback(|| {
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .size_full()
++                    .child("Could not display image")
++                    .into_any_element()
++            }))
++    }
++}
++
+ fn open_mention_uri(
+     mention_uri: MentionUri,
+     workspace: &WeakEntity<Workspace>,
