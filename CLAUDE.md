@@ -43,8 +43,16 @@ git -C "$build_dir" format-patch -1 --no-signature --stdout -- path/to/changed-f
 export ZED_RELEASE_CHANNEL=stable
 export ZED_UPDATE_EXPLANATION='Обновляется локальной сборкой Zed.'
 export RELEASE_VERSION="$(script/get-crate-version zed)"
-cargo build --locked --release -p zed -p cli
+zed_build_cpus="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')"
+systemd-run --user --scope \
+  -p CPUQuota=300% -p MemoryHigh=12G -p MemoryMax=16G -p MemorySwapMax=1G \
+  taskset --cpu-list "$zed_build_cpus" nice -n 10 ionice -c 3 \
+  cargo build --jobs 3 --locked --release -p zed -p cli
 ```
+
+Для локальных сборок, проверок и тестов Cargo используйте привязку через `taskset` максимум к четырём логическим ядрам. Релизная сборка запускает до трёх заданий Cargo. Квота в 300% ограничивает суммарную нагрузку компилятора, линковщика и остальных дочерних процессов мощностью трёх логических ядер. При использовании 12 ГиБ памяти система начинает ограничивать сборку. Жёсткие пределы составляют 16 ГиБ памяти и 1 ГиБ подкачки.
+
+В `.cargo/config.toml` также задано одно задание по умолчанию для фоновых проверок rust-analyzer.
 
 Канал `stable` сохраняет идентификатор приложения `dev.zed.Zed` и использует состояние сеансов стабильной версии. `ZED_UPDATE_EXPLANATION` отключает встроенное обновление, чтобы сохранялась локальная сборка.
 

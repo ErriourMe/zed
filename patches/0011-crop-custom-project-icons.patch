@@ -1,0 +1,582 @@
+From 4523191aeb6e963906fb823824bad9459c7d3750 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sun, 20 Dec 2026 18:49:31 +0300
+Subject: [PATCH] Crop custom project icons before applying them
+
+---
+ Cargo.lock                                    |   1 +
+ crates/project_panel/src/project_panel.rs     |   4 +-
+ crates/sidebar/Cargo.toml                     |   1 +
+ crates/sidebar/src/project_appearance_menu.rs |  46 +--
+ crates/sidebar/src/project_icon_crop.rs       | 327 ++++++++++++++++++
+ crates/sidebar/src/sidebar.rs                 |   6 +-
+ crates/title_bar/src/title_bar.rs             |   3 +-
+ crates/workspace/src/project_appearance.rs    |  52 +--
+ 8 files changed, 375 insertions(+), 65 deletions(-)
+ create mode 100644 crates/sidebar/src/project_icon_crop.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index d70c397c9b..ea10ca6d2d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -17266,6 +17266,7 @@ dependencies = [
+  "git_ui_core",
+  "gpui",
+  "gpui_http_client",
++ "image",
+  "itertools 0.14.0",
+  "language",
+  "language_model",
+diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
+index 6d265f0145..f64dca93fc 100644
+--- a/crates/project_panel/src/project_panel.rs
++++ b/crates/project_panel/src/project_panel.rs
+@@ -6184,8 +6184,8 @@ impl ProjectPanel {
+         let project_badge =
+             (kind.is_dir() && details.path.as_ref() == RelPath::empty()).then(|| {
+                 let key = self.project.read(cx).project_group_key(cx);
+-                let (color, icon) = project_appearance::header_style(&key, cx);
+-                project_appearance::icon_badge(color, icon)
++                let (_, icon) = project_appearance::header_style(&key, cx);
++                icon
+             });
+         let diagnostic_count = details.diagnostic_count;
+         let item_colors = get_item_color(is_sticky, cx);
+diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
+index 1e844a9736..045afd7338 100644
+--- a/crates/sidebar/Cargo.toml
++++ b/crates/sidebar/Cargo.toml
+@@ -30,6 +30,7 @@ feature_flags.workspace = true
+ fs.workspace = true
+ git.workspace = true
+ gpui.workspace = true
++image.workspace = true
+ itertools.workspace = true
+ language_model.workspace = true
+ log.workspace = true
+diff --git a/crates/sidebar/src/project_appearance_menu.rs b/crates/sidebar/src/project_appearance_menu.rs
+index 598d3213fd..daa46d5b21 100644
+--- a/crates/sidebar/src/project_appearance_menu.rs
++++ b/crates/sidebar/src/project_appearance_menu.rs
+@@ -1,11 +1,9 @@
+ use editor::Editor;
+-use gpui::{
+-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions, WeakEntity, rgb,
+-};
++use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, WeakEntity, rgb};
+ use ui::{ContextMenu, Icon, IconName, IconSize, Label, prelude::*};
+ use workspace::{
+     ModalView, MultiWorkspace, ProjectGroupKey,
+-    project_appearance::{COLORS, ProjectAppearances, ProjectIcon, automatic_color, report_error},
++    project_appearance::{COLORS, ProjectAppearances, ProjectIcon, automatic_color},
+ };
+ 
+ const ICONS: &[(&str, IconName)] = &[
+@@ -119,39 +117,13 @@ pub(super) fn menu(
+         menu.separator().entry("Choose Image…", None, {
+             let key = key.clone();
+             let multi_workspace = multi_workspace.clone();
+-            move |_, cx| {
+-                let paths = cx.prompt_for_paths(PathPromptOptions {
+-                    files: true,
+-                    directories: false,
+-                    multiple: false,
+-                    prompt: Some("Choose Project Icon".into()),
+-                });
+-                let key = key.clone();
+-                let multi_workspace = multi_workspace.clone();
+-                cx.spawn(async move |cx| {
+-                    let result = paths
+-                        .await
+-                        .map_err(anyhow::Error::from)
+-                        .and_then(|result| result);
+-                    cx.update(|cx| match result {
+-                        Ok(paths) => {
+-                            if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+-                                ProjectAppearances::update(
+-                                    &key,
+-                                    |appearance| appearance.icon = Some(ProjectIcon::File(path)),
+-                                    multi_workspace,
+-                                    cx,
+-                                );
+-                            }
+-                        }
+-                        Err(error) => report_error(
+-                            &multi_workspace,
+-                            format!("Could not choose a project icon: {error}"),
+-                            cx,
+-                        ),
+-                    });
+-                })
+-                .detach();
++            move |window, cx| {
++                crate::project_icon_crop::choose_image(
++                    key.clone(),
++                    multi_workspace.clone(),
++                    window,
++                    cx,
++                );
+             }
+         })
+     })
+diff --git a/crates/sidebar/src/project_icon_crop.rs b/crates/sidebar/src/project_icon_crop.rs
+new file mode 100644
+index 0000000000..a2491a4a68
+--- /dev/null
++++ b/crates/sidebar/src/project_icon_crop.rs
+@@ -0,0 +1,327 @@
++use gpui::{
++    CursorStyle, DismissEvent, EventEmitter, FocusHandle, Focusable, Image, ImageFormat,
++    MouseButton, PathPromptOptions, Point, WeakEntity, img, point,
++};
++use image::{DynamicImage, ImageReader, RgbaImage, imageops};
++use std::io::Cursor;
++use std::path::PathBuf;
++use std::sync::Arc;
++use ui::prelude::*;
++use util::ResultExt as _;
++use workspace::{
++    ModalView, MultiWorkspace, ProjectGroupKey,
++    project_appearance::{ProjectAppearances, ProjectIcon, report_error},
++};
++
++const PREVIEW_SIZE: f32 = 288.;
++const ICON_SIZE: u32 = 128;
++
++pub(super) fn choose_image(
++    key: ProjectGroupKey,
++    multi_workspace: WeakEntity<MultiWorkspace>,
++    window: &Window,
++    cx: &App,
++) {
++    let paths = cx.prompt_for_paths(PathPromptOptions {
++        files: true,
++        directories: false,
++        multiple: false,
++        prompt: Some("Choose Project Icon".into()),
++    });
++    let executor = cx.background_executor().clone();
++    window
++        .spawn(cx, async move |cx| {
++            let result = async {
++                let Some(path) = paths.await??.and_then(|paths| paths.into_iter().next()) else {
++                    return anyhow::Ok(None);
++                };
++                executor
++                    .spawn(async move { read_image(path).map(Some) })
++                    .await
++            }
++            .await;
++            cx.update(|window, cx| match result {
++                Ok(Some((source, preview))) => {
++                    if let Some(workspace) = multi_workspace.upgrade() {
++                        let workspace = workspace.read(cx).workspace().clone();
++                        workspace.update(cx, |workspace, cx| {
++                            workspace.toggle_modal(window, cx, move |_, cx| {
++                                ProjectIconCrop::new(key, multi_workspace, source, preview, cx)
++                            });
++                        });
++                    }
++                }
++                Ok(None) => {}
++                Err(error) => report_error(
++                    &multi_workspace,
++                    format!("Could not open project icon: {error:#}"),
++                    cx,
++                ),
++            })
++            .log_err();
++        })
++        .detach();
++}
++
++fn read_image(path: PathBuf) -> anyhow::Result<(RgbaImage, Arc<Image>)> {
++    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
++    let mut limits = image::Limits::default();
++    limits.max_image_width = Some(8192);
++    limits.max_image_height = Some(8192);
++    limits.max_alloc = Some(256 * 1024 * 1024);
++    reader.limits(limits);
++    let source = reader.decode()?;
++    anyhow::ensure!(
++        source.width() != 0 && source.height() != 0,
++        "The image is empty"
++    );
++    let source = if source.width().max(source.height()) > 2048 {
++        source.thumbnail(2048, 2048)
++    } else {
++        source
++    };
++    let preview_bytes = if source.width().max(source.height()) > 576 {
++        encode_png(&source.thumbnail(576, 576))?
++    } else {
++        encode_png(&source)?
++    };
++    let preview = Arc::new(Image::from_bytes(ImageFormat::Png, preview_bytes));
++    Ok((source.into_rgba8(), preview))
++}
++
++fn encode_png(image: &DynamicImage) -> anyhow::Result<Vec<u8>> {
++    let mut bytes = Cursor::new(Vec::new());
++    image.write_to(&mut bytes, image::ImageFormat::Png)?;
++    Ok(bytes.into_inner())
++}
++
++struct ProjectIconCrop {
++    key: ProjectGroupKey,
++    multi_workspace: WeakEntity<MultiWorkspace>,
++    source: RgbaImage,
++    preview: Arc<Image>,
++    focus_handle: FocusHandle,
++    center: Point<f32>,
++    zoom: f32,
++    drag_position: Option<Point<Pixels>>,
++    error: Option<SharedString>,
++}
++
++impl EventEmitter<DismissEvent> for ProjectIconCrop {}
++impl ModalView for ProjectIconCrop {}
++
++impl Focusable for ProjectIconCrop {
++    fn focus_handle(&self, _: &App) -> FocusHandle {
++        self.focus_handle.clone()
++    }
++}
++
++impl ProjectIconCrop {
++    fn new(
++        key: ProjectGroupKey,
++        multi_workspace: WeakEntity<MultiWorkspace>,
++        source: RgbaImage,
++        preview: Arc<Image>,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        Self {
++            key,
++            multi_workspace,
++            center: point(source.width() as f32 / 2., source.height() as f32 / 2.),
++            source,
++            preview,
++            focus_handle: cx.focus_handle(),
++            zoom: 1.,
++            drag_position: None,
++            error: None,
++        }
++    }
++
++    fn crop_size(&self) -> u32 {
++        (self.source.width().min(self.source.height()) as f32 / self.zoom)
++            .round()
++            .max(1.) as u32
++    }
++
++    fn clamp_center(&mut self) {
++        let half = self.crop_size() as f32 / 2.;
++        self.center.x = self.center.x.clamp(half, self.source.width() as f32 - half);
++        self.center.y = self
++            .center
++            .y
++            .clamp(half, self.source.height() as f32 - half);
++    }
++
++    fn zoom(&mut self, scale: f32, cx: &mut Context<Self>) {
++        self.zoom = (self.zoom * scale).clamp(1., 8.);
++        self.clamp_center();
++        cx.notify();
++    }
++
++    fn crop_origin(&self) -> Point<u32> {
++        let half = self.crop_size() as f32 / 2.;
++        point(
++            (self.center.x - half).round() as u32,
++            (self.center.y - half).round() as u32,
++        )
++    }
++
++    fn apply(&mut self, cx: &mut Context<Self>) {
++        let origin = self.crop_origin();
++        let size = self.crop_size();
++        let cropped = imageops::crop_imm(&self.source, origin.x, origin.y, size, size).to_image();
++        let resized = imageops::resize(
++            &cropped,
++            ICON_SIZE,
++            ICON_SIZE,
++            imageops::FilterType::Lanczos3,
++        );
++        match encode_png(&DynamicImage::ImageRgba8(resized)) {
++            Ok(bytes) => {
++                ProjectAppearances::update(
++                    &self.key,
++                    |appearance| appearance.icon = Some(ProjectIcon::CroppedPng(bytes)),
++                    self.multi_workspace.clone(),
++                    cx,
++                );
++                cx.emit(DismissEvent);
++            }
++            Err(error) => {
++                self.error = Some(format!("Could not crop the image: {error:#}").into());
++                cx.notify();
++            }
++        }
++    }
++}
++
++impl Render for ProjectIconCrop {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let scale = PREVIEW_SIZE / self.source.width().max(self.source.height()) as f32;
++        let width = self.source.width() as f32 * scale;
++        let height = self.source.height() as f32 * scale;
++        let size = self.crop_size() as f32 * scale;
++        let origin = self.crop_origin();
++        let left = origin.x as f32 * scale;
++        let top = origin.y as f32 * scale;
++        let shade = |left, top, width: f32, height: f32| {
++            div()
++                .absolute()
++                .left(px(left))
++                .top(px(top))
++                .w(px(width.max(0.)))
++                .h(px(height.max(0.)))
++                .bg(gpui::black().opacity(0.58))
++        };
++
++        v_flex()
++            .key_context("menu")
++            .track_focus(&self.focus_handle)
++            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
++            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.apply(cx)))
++            .elevation_2(cx)
++            .gap_3()
++            .p_3()
++            .child(Label::new("Crop Project Icon"))
++            .child(Label::new("Drag the square to reposition it.").size(LabelSize::Small))
++            .child(
++                div()
++                    .flex()
++                    .items_center()
++                    .justify_center()
++                    .size(px(PREVIEW_SIZE))
++                    .bg(cx.theme().colors().editor_background)
++                    .child(
++                        div()
++                            .id("crop-preview")
++                            .relative()
++                            .w(px(width))
++                            .h(px(height))
++                            .cursor(if self.drag_position.is_some() {
++                                CursorStyle::ClosedHand
++                            } else {
++                                CursorStyle::OpenHand
++                            })
++                            .child(img(self.preview.clone()).size_full())
++                            .child(shade(0., 0., width, top))
++                            .child(shade(0., top + size, width, height - top - size))
++                            .child(shade(0., top, left, size))
++                            .child(shade(left + size, top, width - left - size, size))
++                            .child(
++                                div()
++                                    .absolute()
++                                    .left(px(left))
++                                    .top(px(top))
++                                    .size(px(size))
++                                    .border_1()
++                                    .border_color(gpui::white()),
++                            )
++                            .on_mouse_down(
++                                MouseButton::Left,
++                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
++                                    this.drag_position = Some(event.position);
++                                    cx.notify();
++                                }),
++                            )
++                            .on_mouse_move(cx.listener(
++                                move |this, event: &gpui::MouseMoveEvent, _, cx| {
++                                    if event.dragging()
++                                        && let Some(previous) = this.drag_position
++                                    {
++                                        this.drag_position = Some(event.position);
++                                        let delta = event.position - previous;
++                                        this.center.x += delta.x.as_f32() / scale;
++                                        this.center.y += delta.y.as_f32() / scale;
++                                        this.clamp_center();
++                                        cx.notify();
++                                    }
++                                },
++                            ))
++                            .on_mouse_up(
++                                MouseButton::Left,
++                                cx.listener(|this, _, _, cx| {
++                                    this.drag_position = None;
++                                    cx.notify();
++                                }),
++                            )
++                            .on_mouse_up_out(
++                                MouseButton::Left,
++                                cx.listener(|this, _, _, cx| {
++                                    this.drag_position = None;
++                                    cx.notify();
++                                }),
++                            ),
++                    ),
++            )
++            .child(
++                h_flex()
++                    .gap_2()
++                    .child(Label::new("Zoom"))
++                    .child(
++                        Button::new("zoom-out", "−")
++                            .disabled(self.zoom <= 1.)
++                            .on_click(cx.listener(|this, _, _, cx| this.zoom(0.8, cx))),
++                    )
++                    .child(
++                        Button::new("zoom-in", "+")
++                            .disabled(self.zoom >= 8.)
++                            .on_click(cx.listener(|this, _, _, cx| this.zoom(1.25, cx))),
++                    ),
++            )
++            .when_some(self.error.clone(), |modal, error| {
++                modal.child(Label::new(error).color(Color::Error))
++            })
++            .child(
++                h_flex()
++                    .justify_end()
++                    .gap_2()
++                    .child(
++                        Button::new("cancel", "Cancel")
++                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
++                    )
++                    .child(
++                        Button::new("apply", "Apply Crop")
++                            .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
++                    ),
++            )
++    }
++}
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index 2ecca7f3ac..7499c69f07 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -1,4 +1,5 @@
+ mod project_appearance_menu;
++mod project_icon_crop;
+ mod thread_switcher;
+ 
+ use acp_thread::ThreadStatus;
+@@ -2610,10 +2611,7 @@ impl Sidebar {
+                     .min_w_0()
+                     .w_full()
+                     .gap_1()
+-                    .child(workspace::project_appearance::icon_badge(
+-                        project_color,
+-                        project_icon,
+-                    ))
++                    .child(project_icon)
+                     .child(div().min_w_0().overflow_hidden().child(label))
+                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
+                         this.child(icon)
+diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
+index 80371b75e3..d615b98f4a 100644
+--- a/crates/title_bar/src/title_bar.rs
++++ b/crates/title_bar/src/title_bar.rs
+@@ -897,14 +897,13 @@ impl TitleBar {
+                 let key = self.project.read(cx).project_group_key(cx);
+                 let (color, icon) = project_appearance::header_style(&key, cx);
+                 header
+-                    .pl_1()
+                     .rounded_sm()
+                     .bg(linear_gradient(
+                         90.,
+                         linear_color_stop(color.opacity(0.24), 0.),
+                         linear_color_stop(color.opacity(0.), 1.),
+                     ))
+-                    .child(project_appearance::icon_badge(color, icon))
++                    .child(icon)
+             })
+             .child(popover)
+     }
+diff --git a/crates/workspace/src/project_appearance.rs b/crates/workspace/src/project_appearance.rs
+index d0b804fab5..eaab7f2c66 100644
+--- a/crates/workspace/src/project_appearance.rs
++++ b/crates/workspace/src/project_appearance.rs
+@@ -1,10 +1,13 @@
+ use crate::{MultiWorkspace, ProjectGroupKey, Toast, notifications::NotificationId};
+ use db::kvp::KeyValueStore;
+-use gpui::{Global, Hsla, StyledImage as _, Task, WeakEntity, img, rgb};
++use gpui::{
++    Global, Hsla, Image, ImageFormat, ObjectFit, StyledImage as _, Task, WeakEntity, img, rgb,
++};
+ use serde::{Deserialize, Serialize};
+ use std::collections::HashMap;
+ use std::hash::{DefaultHasher, Hash, Hasher};
+ use std::path::PathBuf;
++use std::sync::Arc;
+ use ui::{Icon, IconName, IconSize, prelude::*};
+ use util::ResultExt as _;
+ 
+@@ -32,6 +35,7 @@ pub struct ProjectAppearance {
+ pub enum ProjectIcon {
+     BuiltIn(IconName),
+     File(PathBuf),
++    CroppedPng(Vec<u8>),
+ }
+ 
+ pub struct ProjectAppearances {
+@@ -146,31 +150,39 @@ pub fn automatic_color(key: &ProjectGroupKey) -> u32 {
+ 
+ pub fn header_style(key: &ProjectGroupKey, cx: &App) -> (Hsla, AnyElement) {
+     let appearance = ProjectAppearances::get(key, cx);
+-    let color = rgb(appearance
++    let color: Hsla = rgb(appearance
+         .and_then(|appearance| appearance.color)
+         .unwrap_or_else(|| automatic_color(key)))
+     .into();
+-    let icon = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
+-        Some(ProjectIcon::File(path)) => img(path.clone())
+-            .size_3p5()
+-            .with_fallback(|| project_icon(IconName::Folder))
+-            .into_any_element(),
+-        Some(ProjectIcon::BuiltIn(icon)) => project_icon(*icon),
+-        None => project_icon(IconName::Folder),
++    let custom_image = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
++        Some(ProjectIcon::File(path)) => Some(img(path.clone())),
++        Some(ProjectIcon::CroppedPng(bytes)) => Some(img(Arc::new(Image::from_bytes(
++            ImageFormat::Png,
++            bytes.clone(),
++        )))),
++        _ => None,
+     };
+-    (color, icon)
++    let badge = h_flex().flex_none().size_5().rounded_sm().overflow_hidden();
++    let badge = if let Some(image) = custom_image {
++        badge.child(
++            image
++                .size_full()
++                .object_fit(ObjectFit::Cover)
++                .with_fallback(|| project_icon(IconName::Folder)),
++        )
++    } else {
++        let icon = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
++            Some(ProjectIcon::BuiltIn(icon)) => *icon,
++            _ => IconName::Folder,
++        };
++        badge
++            .justify_center()
++            .bg(color.opacity(0.34))
++            .child(project_icon(icon))
++    };
++    (color, badge.into_any_element())
+ }
+ 
+ fn project_icon(icon: IconName) -> AnyElement {
+     Icon::new(icon).size(IconSize::XSmall).into_any_element()
+ }
+-
+-pub fn icon_badge(color: Hsla, icon: AnyElement) -> impl IntoElement {
+-    h_flex()
+-        .justify_center()
+-        .flex_none()
+-        .size_5()
+-        .rounded_sm()
+-        .bg(color.opacity(0.34))
+-        .child(icon)
+-}

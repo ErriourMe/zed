@@ -1,0 +1,60 @@
+From 2fc12d0e60014ef6b25012792911b293da958a46 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sun, 20 Dec 2026 13:00:19 +0300
+Subject: [PATCH] Fix scrolling in pinned agent questions
+
+---
+ .../src/conversation_view/thread_view.rs       | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 765ee86c72..ad9bcc8e9f 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -46,8 +46,8 @@ use notifications::status_toast::StatusToast;
+ use project::ResolvedPath;
+ use settings::update_settings_file_with_completion;
+ use ui::{
+-    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
+-    SplitButton, SplitButtonStyle, Tab, ToggleState,
++    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, ScrollAxes, Scrollbars, SpinnerLabel,
++    SpinnerVariant, SplitButton, SplitButtonStyle, Tab, ToggleState, WithScrollbar,
+ };
+ use url::Url;
+ use util::markdown::source_position_from_fragment;
+@@ -8267,8 +8267,8 @@ impl ThreadView {
+ 
+     fn render_pending_questions(
+         &self,
+-        window: &Window,
+-        cx: &Context<Self>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
+     ) -> Option<Stateful<Div>> {
+         let thread = self.thread.read(cx);
+         let mut questions = thread.entries().iter().filter_map(|entry| {
+@@ -8277,7 +8277,7 @@ impl ThreadView {
+             };
+             let (index, elicitation) = thread.elicitation(id)?;
+             Self::is_pending_question(elicitation)
+-                .then(|| self.render_elicitation(index, elicitation, cx))
++                .then(|| self.render_elicitation(index, elicitation, cx).flex_none())
+         });
+         let first = questions.next()?;
+ 
+@@ -8287,9 +8287,13 @@ impl ThreadView {
+                 .w_full()
+                 .flex_none()
+                 .max_h(window.viewport_size().height * 0.4)
+-                .overflow_y_scroll()
+                 .child(first)
+-                .children(questions),
++                .children(questions)
++                .custom_scrollbars(
++                    Scrollbars::always_visible(ScrollAxes::Vertical).notify_content(),
++                    window,
++                    cx,
++                ),
+         )
+     }
+ 

@@ -1,0 +1,697 @@
+From ca1b0a5c16c9197ca75575eeccf1ce0b5072f2be Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sun, 20 Dec 2026 13:41:45 +0300
+Subject: [PATCH] Show project appearance in the title bar and file tree
+
+---
+ crates/project_panel/src/project_panel.rs     |  34 +++-
+ crates/sidebar/Cargo.toml                     |   1 -
+ ...pearance.rs => project_appearance_menu.rs} | 173 +----------------
+ crates/sidebar/src/sidebar.rs                 |  23 +--
+ crates/title_bar/src/title_bar.rs             |  86 +++------
+ crates/workspace/src/project_appearance.rs    | 176 ++++++++++++++++++
+ crates/workspace/src/workspace.rs             |   1 +
+ 7 files changed, 253 insertions(+), 241 deletions(-)
+ rename crates/sidebar/src/{project_appearance.rs => project_appearance_menu.rs} (64%)
+ create mode 100644 crates/workspace/src/project_appearance.rs
+
+diff --git a/crates/project_panel/src/project_panel.rs b/crates/project_panel/src/project_panel.rs
+index 2956f6e350..6d265f0145 100644
+--- a/crates/project_panel/src/project_panel.rs
++++ b/crates/project_panel/src/project_panel.rs
+@@ -78,6 +78,7 @@ use workspace::{
+     focus_follows_mouse::FocusFollowsMouse as _,
+     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
+     open_file_permalink,
++    project_appearance::{self, ProjectAppearances},
+ };
+ use worktree::CreatedEntry;
+ use zed_actions::{
+@@ -856,6 +857,10 @@ impl ProjectPanel {
+             )
+             .detach();
+ 
++            ProjectAppearances::init(cx);
++            cx.observe_global::<ProjectAppearances>(|_, cx| cx.notify())
++                .detach();
++
+             cx.observe_global::<FileIcons>(|_, cx| {
+                 cx.notify();
+             })
+@@ -6176,6 +6181,12 @@ impl ProjectPanel {
+         let diagnostic_severity = details.diagnostic_severity;
+         let diagnostic_mark = details.diagnostic_mark;
+         let reserves_chevron_slot = details.reserves_chevron_slot;
++        let project_badge =
++            (kind.is_dir() && details.path.as_ref() == RelPath::empty()).then(|| {
++                let key = self.project.read(cx).project_group_key(cx);
++                let (color, icon) = project_appearance::header_style(&key, cx);
++                project_appearance::icon_badge(color, icon)
++            });
+         let diagnostic_count = details.diagnostic_count;
+         let item_colors = get_item_color(is_sticky, cx);
+ 
+@@ -6757,7 +6768,28 @@ impl ProjectPanel {
+                             .into_any_element()
+                         };
+ 
+-                        let icon_slot = if let Some(icon) = &icon {
++                        let icon_slot = if let Some(project_badge) = project_badge {
++                            Some(div().relative().child(project_badge).when_some(
++                                decoration_color.filter(|_| {
++                                    matches!(
++                                        diagnostic_mark,
++                                        Some(
++                                            DiagnosticMark::OnIcon(_)
++                                                | DiagnosticMark::Standalone(_)
++                                        )
++                                    )
++                                }),
++                                |badge, color| {
++                                    badge.child(
++                                        div()
++                                            .absolute()
++                                            .right_0()
++                                            .bottom_0()
++                                            .child(Indicator::dot().color(color)),
++                                    )
++                                },
++                            ))
++                        } else if let Some(icon) = &icon {
+                             Some(match diagnostic_mark.zip(decoration_color) {
+                                 Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
+                                     div().child(decorated(icon.clone(), decoration_kind, color))
+diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
+index bf50e21d13..1e844a9736 100644
+--- a/crates/sidebar/Cargo.toml
++++ b/crates/sidebar/Cargo.toml
+@@ -25,7 +25,6 @@ agent_settings.workspace = true
+ agent_ui = { workspace = true, features = ["audio"] }
+ anyhow.workspace = true
+ chrono.workspace = true
+-db.workspace = true
+ editor.workspace = true
+ feature_flags.workspace = true
+ fs.workspace = true
+diff --git a/crates/sidebar/src/project_appearance.rs b/crates/sidebar/src/project_appearance_menu.rs
+similarity index 64%
+rename from crates/sidebar/src/project_appearance.rs
+rename to crates/sidebar/src/project_appearance_menu.rs
+index d31c8c5769..598d3213fd 100644
+--- a/crates/sidebar/src/project_appearance.rs
++++ b/crates/sidebar/src/project_appearance_menu.rs
+@@ -1,30 +1,12 @@
+-use db::kvp::KeyValueStore;
+ use editor::Editor;
+ use gpui::{
+-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global, Hsla, PathPromptOptions,
+-    StyledImage as _, Task, WeakEntity, img, rgb,
++    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions, WeakEntity, rgb,
+ };
+-use serde::{Deserialize, Serialize};
+-use std::collections::HashMap;
+-use std::hash::{DefaultHasher, Hash, Hasher};
+-use std::path::PathBuf;
+ use ui::{ContextMenu, Icon, IconName, IconSize, Label, prelude::*};
+-use util::ResultExt as _;
+-use workspace::{ModalView, MultiWorkspace, ProjectGroupKey, Toast, notifications::NotificationId};
+-
+-const STORAGE_KEY: &str = "sidebar.project-appearances";
+-
+-const COLORS: &[(&str, u32)] = &[
+-    ("Amber", 0xD49338),
+-    ("Rust", 0xC56C59),
+-    ("Olive", 0x9B9E50),
+-    ("Green", 0x5EAA72),
+-    ("Teal", 0x48A69D),
+-    ("Sky", 0x579BCD),
+-    ("Blue", 0x727FDC),
+-    ("Violet", 0xA27AD5),
+-    ("Rose", 0xCC729A),
+-];
++use workspace::{
++    ModalView, MultiWorkspace, ProjectGroupKey,
++    project_appearance::{COLORS, ProjectAppearances, ProjectIcon, automatic_color, report_error},
++};
+ 
+ const ICONS: &[(&str, IconName)] = &[
+     ("Folder", IconName::Folder),
+@@ -36,145 +18,6 @@ const ICONS: &[(&str, IconName)] = &[
+     ("Star", IconName::Star),
+ ];
+ 
+-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+-struct ProjectAppearance {
+-    color: Option<u32>,
+-    icon: Option<ProjectIcon>,
+-}
+-
+-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+-enum ProjectIcon {
+-    BuiltIn(IconName),
+-    File(PathBuf),
+-}
+-
+-pub(super) struct ProjectAppearances {
+-    projects: HashMap<String, ProjectAppearance>,
+-    save_task: Option<Task<()>>,
+-}
+-
+-impl Global for ProjectAppearances {}
+-
+-impl ProjectAppearances {
+-    pub(super) fn init(cx: &mut App) {
+-        if cx.has_global::<Self>() {
+-            return;
+-        }
+-
+-        let projects = KeyValueStore::global(cx)
+-            .read_kvp(STORAGE_KEY)
+-            .log_err()
+-            .flatten()
+-            .and_then(|value| serde_json::from_str(&value).log_err())
+-            .unwrap_or_default();
+-        cx.set_global(Self {
+-            projects,
+-            save_task: None,
+-        });
+-    }
+-
+-    fn get<'a>(key: &str, cx: &'a App) -> Option<&'a ProjectAppearance> {
+-        cx.try_global::<Self>()?.projects.get(key)
+-    }
+-
+-    fn update(
+-        key: &str,
+-        change: impl FnOnce(&mut ProjectAppearance),
+-        multi_workspace: WeakEntity<MultiWorkspace>,
+-        cx: &mut App,
+-    ) {
+-        let store = cx.global_mut::<Self>();
+-        let mut appearance = store.projects.get(key).cloned().unwrap_or_default();
+-        change(&mut appearance);
+-
+-        if appearance == ProjectAppearance::default() {
+-            store.projects.remove(key);
+-        } else {
+-            store.projects.insert(key.to_owned(), appearance);
+-        }
+-
+-        let value = match serde_json::to_string(&store.projects) {
+-            Ok(value) => value,
+-            Err(error) => {
+-                report_error(
+-                    &multi_workspace,
+-                    format!("Could not save project appearance: {error}"),
+-                    cx,
+-                );
+-                return;
+-            }
+-        };
+-        let previous_save = store.save_task.take();
+-        let db = KeyValueStore::global(cx);
+-        let save = cx.spawn(async move |cx| {
+-            if let Some(previous_save) = previous_save {
+-                previous_save.await;
+-            }
+-            if let Err(error) = db.write_kvp(STORAGE_KEY.into(), value).await {
+-                cx.update(|cx| {
+-                    report_error(
+-                        &multi_workspace,
+-                        format!("Could not save project appearance: {error}"),
+-                        cx,
+-                    );
+-                });
+-            }
+-        });
+-        cx.global_mut::<Self>().save_task = Some(save);
+-    }
+-}
+-
+-fn report_error(multi_workspace: &WeakEntity<MultiWorkspace>, message: String, cx: &mut App) {
+-    log::error!("{message}");
+-    if let Some(multi_workspace) = multi_workspace.upgrade() {
+-        let workspace = multi_workspace.read(cx).workspace().clone();
+-        workspace.update(cx, |workspace, cx| {
+-            struct ProjectAppearanceError;
+-            workspace.show_toast(
+-                Toast::new(NotificationId::unique::<ProjectAppearanceError>(), message).autohide(),
+-                cx,
+-            );
+-        });
+-    }
+-}
+-
+-fn storage_key(key: &ProjectGroupKey) -> String {
+-    // Use the remote identity so connection settings do not affect appearance.
+-    format!(
+-        "{:?}:{:?}",
+-        key.host().map(|host| host.identity()),
+-        key.path_list()
+-            .paths()
+-            .iter()
+-            .map(|path| path.as_os_str().as_encoded_bytes())
+-            .collect::<Vec<_>>(),
+-    )
+-}
+-
+-fn automatic_color(key: &str) -> u32 {
+-    let mut hasher = DefaultHasher::new();
+-    key.hash(&mut hasher);
+-    COLORS[(hasher.finish() % COLORS.len() as u64) as usize].1
+-}
+-
+-pub(super) fn header_style(key: &ProjectGroupKey, cx: &App) -> (Hsla, AnyElement) {
+-    let key = storage_key(key);
+-    let appearance = ProjectAppearances::get(&key, cx);
+-    let color = rgb(appearance
+-        .and_then(|appearance| appearance.color)
+-        .unwrap_or_else(|| automatic_color(&key)))
+-    .into();
+-    let icon = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
+-        Some(ProjectIcon::File(path)) => img(path.clone())
+-            .size_3p5()
+-            .with_fallback(|| project_icon(IconName::Folder))
+-            .into_any_element(),
+-        Some(ProjectIcon::BuiltIn(icon)) => project_icon(*icon),
+-        None => project_icon(IconName::Folder),
+-    };
+-    (color, icon)
+-}
+-
+ fn project_icon(icon: IconName) -> AnyElement {
+     Icon::new(icon).size(IconSize::XSmall).into_any_element()
+ }
+@@ -184,7 +27,7 @@ pub(super) fn menu(
+     key: &ProjectGroupKey,
+     multi_workspace: WeakEntity<MultiWorkspace>,
+ ) -> ContextMenu {
+-    let key = storage_key(key);
++    let key = key.clone();
+     menu.submenu("Project Color", {
+         let key = key.clone();
+         let multi_workspace = multi_workspace.clone();
+@@ -325,7 +168,7 @@ fn menu_row(icon: AnyElement, label: &'static str, selected: bool) -> AnyElement
+ }
+ 
+ struct ProjectColorModal {
+-    key: String,
++    key: ProjectGroupKey,
+     multi_workspace: WeakEntity<MultiWorkspace>,
+     editor: Entity<Editor>,
+     invalid_color: bool,
+@@ -342,7 +185,7 @@ impl Focusable for ProjectColorModal {
+ 
+ impl ProjectColorModal {
+     fn new(
+-        key: String,
++        key: ProjectGroupKey,
+         multi_workspace: WeakEntity<MultiWorkspace>,
+         color: u32,
+         window: &mut Window,
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index 227c0c3df2..2ecca7f3ac 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -1,4 +1,4 @@
+-mod project_appearance;
++mod project_appearance_menu;
+ mod thread_switcher;
+ 
+ use acp_thread::ThreadStatus;
+@@ -992,8 +992,8 @@ impl Sidebar {
+             .detach();
+ 
+         AgentThreadWorktreeLabelFlag::watch(cx);
+-        project_appearance::ProjectAppearances::init(cx);
+-        cx.observe_global::<project_appearance::ProjectAppearances>(|_, cx| cx.notify())
++        workspace::project_appearance::ProjectAppearances::init(cx);
++        cx.observe_global::<workspace::project_appearance::ProjectAppearances>(|_, cx| cx.notify())
+             .detach();
+ 
+         let mut previous_default_width =
+@@ -2550,7 +2550,7 @@ impl Sidebar {
+         let key_for_focus = key.clone();
+ 
+         let color = cx.theme().colors();
+-        let (project_color, project_icon) = project_appearance::header_style(key, cx);
++        let (project_color, project_icon) = workspace::project_appearance::header_style(key, cx);
+         let label = if highlight_positions.is_empty() {
+             Label::new(label.clone())
+                 .when(is_active, |this| this.weight(FontWeight::BOLD))
+@@ -2610,15 +2610,10 @@ impl Sidebar {
+                     .min_w_0()
+                     .w_full()
+                     .gap_1()
+-                    .child(
+-                        h_flex()
+-                            .justify_center()
+-                            .flex_none()
+-                            .size_5()
+-                            .rounded_sm()
+-                            .bg(project_color.opacity(0.34))
+-                            .child(project_icon),
+-                    )
++                    .child(workspace::project_appearance::icon_badge(
++                        project_color,
++                        project_icon,
++                    ))
+                     .child(div().min_w_0().overflow_hidden().child(label))
+                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
+                         this.child(icon)
+@@ -3244,7 +3239,7 @@ impl Sidebar {
+                             )
+                             .selectable(!is_active);
+ 
+-                        let menu = project_appearance::menu(
++                        let menu = project_appearance_menu::menu(
+                             menu.separator(),
+                             &project_group_key,
+                             multi_workspace.clone(),
+diff --git a/crates/title_bar/src/title_bar.rs b/crates/title_bar/src/title_bar.rs
+index 4295f3ca06..80371b75e3 100644
+--- a/crates/title_bar/src/title_bar.rs
++++ b/crates/title_bar/src/title_bar.rs
+@@ -33,7 +33,7 @@ use gpui::{
+     Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, Context, Element, Entity,
+     Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+     StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
+-    pulsating_between,
++    linear_color_stop, linear_gradient, pulsating_between,
+ };
+ use onboarding_banner::OnboardingBanner;
+ use project::{
+@@ -57,6 +57,7 @@ use util::ResultExt;
+ use workspace::{
+     AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
+     notifications::{NotifyResultExt, NotifyTaskExt as _},
++    project_appearance::{self, ProjectAppearances},
+ };
+ 
+ use zed_actions::OpenRemote;
+@@ -494,7 +495,8 @@ impl TitleBar {
+             }
+         };
+ 
+-        let mut subscriptions = Vec::new();
++        ProjectAppearances::init(cx);
++        let mut subscriptions = vec![cx.observe_global::<ProjectAppearances>(|_, cx| cx.notify())];
+         subscriptions.push(
+             cx.observe(&workspace.weak_handle().upgrade().unwrap(), |_, _, cx| {
+                 cx.notify()
+@@ -842,11 +844,11 @@ impl TitleBar {
+             .map(|mw| mw.read(cx).is_threads_list_view_active(cx))
+             .unwrap_or(false);
+ 
+-        if is_sidebar_open && is_threads_list_view_active {
+-            return self
+-                .render_recent_projects_popover(display_name, is_project_selected, cx)
+-                .into_any_element();
+-        }
++        let popover_id = if is_sidebar_open && is_threads_list_view_active {
++            "sidebar-title-recent-projects-menu"
++        } else {
++            "recent-projects-menu"
++        };
+ 
+         let focus_handle = workspace
+             .upgrade()
+@@ -860,7 +862,7 @@ impl TitleBar {
+             .map(|mw| mw.read(cx).project_group_keys())
+             .unwrap_or_default();
+ 
+-        PopoverMenu::new("recent-projects-menu")
++        let popover = PopoverMenu::new(popover_id)
+             .menu(move |window, cx| {
+                 Some(recent_projects::RecentProjects::popover(
+                     workspace.clone(),
+@@ -888,59 +890,23 @@ impl TitleBar {
+                     Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
+                 },
+             )
+-            .anchor(gpui::Anchor::TopLeft)
+-            .into_any_element()
+-    }
+-
+-    fn render_recent_projects_popover(
+-        &self,
+-        display_name: String,
+-        is_project_selected: bool,
+-        cx: &mut Context<Self>,
+-    ) -> impl IntoElement {
+-        let workspace = self.workspace.clone();
+-
+-        let focus_handle = workspace
+-            .upgrade()
+-            .map(|w| w.read(cx).focus_handle(cx))
+-            .unwrap_or_else(|| cx.focus_handle());
+-
+-        let window_project_groups: Vec<_> = self
+-            .multi_workspace
+-            .as_ref()
+-            .and_then(|mw| mw.upgrade())
+-            .map(|mw| mw.read(cx).project_group_keys())
+-            .unwrap_or_default();
+-
+-        PopoverMenu::new("sidebar-title-recent-projects-menu")
+-            .menu(move |window, cx| {
+-                Some(recent_projects::RecentProjects::popover(
+-                    workspace.clone(),
+-                    window_project_groups.clone(),
+-                    None,
+-                    focus_handle.clone(),
+-                    window,
+-                    cx,
+-                ))
++            .anchor(gpui::Anchor::TopLeft);
++
++        h_flex()
++            .when(is_project_selected, |header| {
++                let key = self.project.read(cx).project_group_key(cx);
++                let (color, icon) = project_appearance::header_style(&key, cx);
++                header
++                    .pl_1()
++                    .rounded_sm()
++                    .bg(linear_gradient(
++                        90.,
++                        linear_color_stop(color.opacity(0.24), 0.),
++                        linear_color_stop(color.opacity(0.), 1.),
++                    ))
++                    .child(project_appearance::icon_badge(color, icon))
+             })
+-            .trigger_with_tooltip(
+-                Button::new("project_name_trigger", display_name)
+-                    .label_size(LabelSize::Small)
+-                    .tab_index(0isize)
+-                    .when(self.worktree_count(cx) > 1, |this| {
+-                        this.end_icon(
+-                            Icon::new(IconName::ChevronDown)
+-                                .size(IconSize::XSmall)
+-                                .color(Color::Muted),
+-                        )
+-                    })
+-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+-                move |_window, cx| {
+-                    Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
+-                },
+-            )
+-            .anchor(gpui::Anchor::TopLeft)
++            .child(popover)
+     }
+ 
+     fn render_worktree_and_branch(
+diff --git a/crates/workspace/src/project_appearance.rs b/crates/workspace/src/project_appearance.rs
+new file mode 100644
+index 0000000000..d0b804fab5
+--- /dev/null
++++ b/crates/workspace/src/project_appearance.rs
+@@ -0,0 +1,176 @@
++use crate::{MultiWorkspace, ProjectGroupKey, Toast, notifications::NotificationId};
++use db::kvp::KeyValueStore;
++use gpui::{Global, Hsla, StyledImage as _, Task, WeakEntity, img, rgb};
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::path::PathBuf;
++use ui::{Icon, IconName, IconSize, prelude::*};
++use util::ResultExt as _;
++
++const STORAGE_KEY: &str = "sidebar.project-appearances";
++
++pub const COLORS: &[(&str, u32)] = &[
++    ("Amber", 0xD49338),
++    ("Rust", 0xC56C59),
++    ("Olive", 0x9B9E50),
++    ("Green", 0x5EAA72),
++    ("Teal", 0x48A69D),
++    ("Sky", 0x579BCD),
++    ("Blue", 0x727FDC),
++    ("Violet", 0xA27AD5),
++    ("Rose", 0xCC729A),
++];
++
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ProjectAppearance {
++    pub color: Option<u32>,
++    pub icon: Option<ProjectIcon>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub enum ProjectIcon {
++    BuiltIn(IconName),
++    File(PathBuf),
++}
++
++pub struct ProjectAppearances {
++    projects: HashMap<String, ProjectAppearance>,
++    save_task: Option<Task<()>>,
++}
++
++impl Global for ProjectAppearances {}
++
++impl ProjectAppearances {
++    pub fn init(cx: &mut App) {
++        if cx.has_global::<Self>() {
++            return;
++        }
++
++        let projects = KeyValueStore::global(cx)
++            .read_kvp(STORAGE_KEY)
++            .log_err()
++            .flatten()
++            .and_then(|value| serde_json::from_str(&value).log_err())
++            .unwrap_or_default();
++        cx.set_global(Self {
++            projects,
++            save_task: None,
++        });
++    }
++
++    pub fn get<'a>(key: &ProjectGroupKey, cx: &'a App) -> Option<&'a ProjectAppearance> {
++        cx.try_global::<Self>()?.projects.get(&storage_key(key))
++    }
++
++    pub fn update(
++        key: &ProjectGroupKey,
++        change: impl FnOnce(&mut ProjectAppearance),
++        multi_workspace: WeakEntity<MultiWorkspace>,
++        cx: &mut App,
++    ) {
++        let key = storage_key(key);
++        let store = cx.global_mut::<Self>();
++        let mut appearance = store.projects.get(&key).cloned().unwrap_or_default();
++        change(&mut appearance);
++
++        if appearance == ProjectAppearance::default() {
++            store.projects.remove(&key);
++        } else {
++            store.projects.insert(key, appearance);
++        }
++
++        let value = match serde_json::to_string(&store.projects) {
++            Ok(value) => value,
++            Err(error) => {
++                report_error(
++                    &multi_workspace,
++                    format!("Could not save project appearance: {error}"),
++                    cx,
++                );
++                return;
++            }
++        };
++        let previous_save = store.save_task.take();
++        let db = KeyValueStore::global(cx);
++        let save = cx.spawn(async move |cx| {
++            if let Some(previous_save) = previous_save {
++                previous_save.await;
++            }
++            if let Err(error) = db.write_kvp(STORAGE_KEY.into(), value).await {
++                cx.update(|cx| {
++                    report_error(
++                        &multi_workspace,
++                        format!("Could not save project appearance: {error}"),
++                        cx,
++                    );
++                });
++            }
++        });
++        cx.global_mut::<Self>().save_task = Some(save);
++    }
++}
++
++pub fn report_error(multi_workspace: &WeakEntity<MultiWorkspace>, message: String, cx: &mut App) {
++    log::error!("{message}");
++    if let Some(multi_workspace) = multi_workspace.upgrade() {
++        let workspace = multi_workspace.read(cx).workspace().clone();
++        workspace.update(cx, |workspace, cx| {
++            struct ProjectAppearanceError;
++            workspace.show_toast(
++                Toast::new(NotificationId::unique::<ProjectAppearanceError>(), message).autohide(),
++                cx,
++            );
++        });
++    }
++}
++
++fn storage_key(key: &ProjectGroupKey) -> String {
++    // Use the remote identity so connection settings do not affect appearance.
++    format!(
++        "{:?}:{:?}",
++        key.host().map(|host| host.identity()),
++        key.path_list()
++            .paths()
++            .iter()
++            .map(|path| path.as_os_str().as_encoded_bytes())
++            .collect::<Vec<_>>(),
++    )
++}
++
++pub fn automatic_color(key: &ProjectGroupKey) -> u32 {
++    let mut hasher = DefaultHasher::new();
++    storage_key(key).hash(&mut hasher);
++    COLORS[(hasher.finish() % COLORS.len() as u64) as usize].1
++}
++
++pub fn header_style(key: &ProjectGroupKey, cx: &App) -> (Hsla, AnyElement) {
++    let appearance = ProjectAppearances::get(key, cx);
++    let color = rgb(appearance
++        .and_then(|appearance| appearance.color)
++        .unwrap_or_else(|| automatic_color(key)))
++    .into();
++    let icon = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
++        Some(ProjectIcon::File(path)) => img(path.clone())
++            .size_3p5()
++            .with_fallback(|| project_icon(IconName::Folder))
++            .into_any_element(),
++        Some(ProjectIcon::BuiltIn(icon)) => project_icon(*icon),
++        None => project_icon(IconName::Folder),
++    };
++    (color, icon)
++}
++
++fn project_icon(icon: IconName) -> AnyElement {
++    Icon::new(icon).size(IconSize::XSmall).into_any_element()
++}
++
++pub fn icon_badge(color: Hsla, icon: AnyElement) -> impl IntoElement {
++    h_flex()
++        .justify_center()
++        .flex_none()
++        .size_5()
++        .rounded_sm()
++        .bg(color.opacity(0.34))
++        .child(icon)
++}
+diff --git a/crates/workspace/src/workspace.rs b/crates/workspace/src/workspace.rs
+index 6159572d07..6aeccc6271 100644
+--- a/crates/workspace/src/workspace.rs
++++ b/crates/workspace/src/workspace.rs
+@@ -15,6 +15,7 @@ pub mod path_list {
+ }
+ pub mod path_link;
+ mod persistence;
++pub mod project_appearance;
+ pub mod searchable;
+ pub mod security_modal;
+ pub mod shared_screen;

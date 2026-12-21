@@ -1,0 +1,644 @@
+From 5a8463887286818b97d44e341146bb5fef2e6a9c Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Sun, 20 Dec 2026 13:37:50 +0300
+Subject: [PATCH] Customize project appearance in the sidebar
+
+---
+ crates/sidebar/Cargo.toml                |   1 +
+ crates/sidebar/src/project_appearance.rs | 422 +++++++++++++++++++++++
+ crates/sidebar/src/sidebar.rs            | 118 +++----
+ 3 files changed, 482 insertions(+), 59 deletions(-)
+ create mode 100644 crates/sidebar/src/project_appearance.rs
+
+diff --git a/crates/sidebar/Cargo.toml b/crates/sidebar/Cargo.toml
+index 1e844a9736..bf50e21d13 100644
+--- a/crates/sidebar/Cargo.toml
++++ b/crates/sidebar/Cargo.toml
+@@ -25,6 +25,7 @@ agent_settings.workspace = true
+ agent_ui = { workspace = true, features = ["audio"] }
+ anyhow.workspace = true
+ chrono.workspace = true
++db.workspace = true
+ editor.workspace = true
+ feature_flags.workspace = true
+ fs.workspace = true
+diff --git a/crates/sidebar/src/project_appearance.rs b/crates/sidebar/src/project_appearance.rs
+new file mode 100644
+index 0000000000..d31c8c5769
+--- /dev/null
++++ b/crates/sidebar/src/project_appearance.rs
+@@ -0,0 +1,422 @@
++use db::kvp::KeyValueStore;
++use editor::Editor;
++use gpui::{
++    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global, Hsla, PathPromptOptions,
++    StyledImage as _, Task, WeakEntity, img, rgb,
++};
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::hash::{DefaultHasher, Hash, Hasher};
++use std::path::PathBuf;
++use ui::{ContextMenu, Icon, IconName, IconSize, Label, prelude::*};
++use util::ResultExt as _;
++use workspace::{ModalView, MultiWorkspace, ProjectGroupKey, Toast, notifications::NotificationId};
++
++const STORAGE_KEY: &str = "sidebar.project-appearances";
++
++const COLORS: &[(&str, u32)] = &[
++    ("Amber", 0xD49338),
++    ("Rust", 0xC56C59),
++    ("Olive", 0x9B9E50),
++    ("Green", 0x5EAA72),
++    ("Teal", 0x48A69D),
++    ("Sky", 0x579BCD),
++    ("Blue", 0x727FDC),
++    ("Violet", 0xA27AD5),
++    ("Rose", 0xCC729A),
++];
++
++const ICONS: &[(&str, IconName)] = &[
++    ("Folder", IconName::Folder),
++    ("Code", IconName::Code),
++    ("Terminal", IconName::Terminal),
++    ("Git Branch", IconName::GitBranch),
++    ("Server", IconName::Server),
++    ("Book", IconName::Book),
++    ("Star", IconName::Star),
++];
++
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++struct ProjectAppearance {
++    color: Option<u32>,
++    icon: Option<ProjectIcon>,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++enum ProjectIcon {
++    BuiltIn(IconName),
++    File(PathBuf),
++}
++
++pub(super) struct ProjectAppearances {
++    projects: HashMap<String, ProjectAppearance>,
++    save_task: Option<Task<()>>,
++}
++
++impl Global for ProjectAppearances {}
++
++impl ProjectAppearances {
++    pub(super) fn init(cx: &mut App) {
++        if cx.has_global::<Self>() {
++            return;
++        }
++
++        let projects = KeyValueStore::global(cx)
++            .read_kvp(STORAGE_KEY)
++            .log_err()
++            .flatten()
++            .and_then(|value| serde_json::from_str(&value).log_err())
++            .unwrap_or_default();
++        cx.set_global(Self {
++            projects,
++            save_task: None,
++        });
++    }
++
++    fn get<'a>(key: &str, cx: &'a App) -> Option<&'a ProjectAppearance> {
++        cx.try_global::<Self>()?.projects.get(key)
++    }
++
++    fn update(
++        key: &str,
++        change: impl FnOnce(&mut ProjectAppearance),
++        multi_workspace: WeakEntity<MultiWorkspace>,
++        cx: &mut App,
++    ) {
++        let store = cx.global_mut::<Self>();
++        let mut appearance = store.projects.get(key).cloned().unwrap_or_default();
++        change(&mut appearance);
++
++        if appearance == ProjectAppearance::default() {
++            store.projects.remove(key);
++        } else {
++            store.projects.insert(key.to_owned(), appearance);
++        }
++
++        let value = match serde_json::to_string(&store.projects) {
++            Ok(value) => value,
++            Err(error) => {
++                report_error(
++                    &multi_workspace,
++                    format!("Could not save project appearance: {error}"),
++                    cx,
++                );
++                return;
++            }
++        };
++        let previous_save = store.save_task.take();
++        let db = KeyValueStore::global(cx);
++        let save = cx.spawn(async move |cx| {
++            if let Some(previous_save) = previous_save {
++                previous_save.await;
++            }
++            if let Err(error) = db.write_kvp(STORAGE_KEY.into(), value).await {
++                cx.update(|cx| {
++                    report_error(
++                        &multi_workspace,
++                        format!("Could not save project appearance: {error}"),
++                        cx,
++                    );
++                });
++            }
++        });
++        cx.global_mut::<Self>().save_task = Some(save);
++    }
++}
++
++fn report_error(multi_workspace: &WeakEntity<MultiWorkspace>, message: String, cx: &mut App) {
++    log::error!("{message}");
++    if let Some(multi_workspace) = multi_workspace.upgrade() {
++        let workspace = multi_workspace.read(cx).workspace().clone();
++        workspace.update(cx, |workspace, cx| {
++            struct ProjectAppearanceError;
++            workspace.show_toast(
++                Toast::new(NotificationId::unique::<ProjectAppearanceError>(), message).autohide(),
++                cx,
++            );
++        });
++    }
++}
++
++fn storage_key(key: &ProjectGroupKey) -> String {
++    // Use the remote identity so connection settings do not affect appearance.
++    format!(
++        "{:?}:{:?}",
++        key.host().map(|host| host.identity()),
++        key.path_list()
++            .paths()
++            .iter()
++            .map(|path| path.as_os_str().as_encoded_bytes())
++            .collect::<Vec<_>>(),
++    )
++}
++
++fn automatic_color(key: &str) -> u32 {
++    let mut hasher = DefaultHasher::new();
++    key.hash(&mut hasher);
++    COLORS[(hasher.finish() % COLORS.len() as u64) as usize].1
++}
++
++pub(super) fn header_style(key: &ProjectGroupKey, cx: &App) -> (Hsla, AnyElement) {
++    let key = storage_key(key);
++    let appearance = ProjectAppearances::get(&key, cx);
++    let color = rgb(appearance
++        .and_then(|appearance| appearance.color)
++        .unwrap_or_else(|| automatic_color(&key)))
++    .into();
++    let icon = match appearance.and_then(|appearance| appearance.icon.as_ref()) {
++        Some(ProjectIcon::File(path)) => img(path.clone())
++            .size_3p5()
++            .with_fallback(|| project_icon(IconName::Folder))
++            .into_any_element(),
++        Some(ProjectIcon::BuiltIn(icon)) => project_icon(*icon),
++        None => project_icon(IconName::Folder),
++    };
++    (color, icon)
++}
++
++fn project_icon(icon: IconName) -> AnyElement {
++    Icon::new(icon).size(IconSize::XSmall).into_any_element()
++}
++
++pub(super) fn menu(
++    menu: ContextMenu,
++    key: &ProjectGroupKey,
++    multi_workspace: WeakEntity<MultiWorkspace>,
++) -> ContextMenu {
++    let key = storage_key(key);
++    menu.submenu("Project Color", {
++        let key = key.clone();
++        let multi_workspace = multi_workspace.clone();
++        move |mut menu, _, cx| {
++            let selected =
++                ProjectAppearances::get(&key, cx).and_then(|appearance| appearance.color);
++            for (name, value, color) in std::iter::once(("Automatic", None, automatic_color(&key)))
++                .chain(
++                    COLORS
++                        .iter()
++                        .map(|&(name, color)| (name, Some(color), color)),
++                )
++            {
++                menu = menu.custom_entry(
++                    move |_, _| {
++                        menu_row(
++                            div()
++                                .size_3()
++                                .rounded_sm()
++                                .bg(rgb(color))
++                                .into_any_element(),
++                            name,
++                            selected == value,
++                        )
++                    },
++                    {
++                        let key = key.clone();
++                        let multi_workspace = multi_workspace.clone();
++                        move |_, cx| {
++                            ProjectAppearances::update(
++                                &key,
++                                |appearance| appearance.color = value,
++                                multi_workspace.clone(),
++                                cx,
++                            );
++                        }
++                    },
++                );
++            }
++            menu.separator().entry("Custom Color…", None, {
++                let key = key.clone();
++                let multi_workspace = multi_workspace.clone();
++                move |window, cx| {
++                    let Some(multi_workspace_entity) = multi_workspace.upgrade() else {
++                        return;
++                    };
++                    let workspace = multi_workspace_entity.read(cx).workspace().clone();
++                    let color = ProjectAppearances::get(&key, cx)
++                        .and_then(|appearance| appearance.color)
++                        .unwrap_or_else(|| automatic_color(&key));
++                    let key = key.clone();
++                    let multi_workspace = multi_workspace.clone();
++                    window.defer(cx, move |window, cx| {
++                        workspace.update(cx, |workspace, cx| {
++                            workspace.toggle_modal(window, cx, move |window, cx| {
++                                ProjectColorModal::new(key, multi_workspace, color, window, cx)
++                            });
++                        });
++                    });
++                }
++            })
++        }
++    })
++    .submenu("Project Icon", move |mut menu, _, cx| {
++        let selected =
++            ProjectAppearances::get(&key, cx).and_then(|appearance| appearance.icon.as_ref());
++        for &(name, icon) in ICONS {
++            let is_selected = selected == Some(&ProjectIcon::BuiltIn(icon))
++                || (selected.is_none() && icon == IconName::Folder);
++            menu = menu.custom_entry(
++                move |_, _| menu_row(project_icon(icon), name, is_selected),
++                {
++                    let key = key.clone();
++                    let multi_workspace = multi_workspace.clone();
++                    move |_, cx| {
++                        ProjectAppearances::update(
++                            &key,
++                            |appearance| {
++                                appearance.icon = (icon != IconName::Folder)
++                                    .then_some(ProjectIcon::BuiltIn(icon));
++                            },
++                            multi_workspace.clone(),
++                            cx,
++                        );
++                    }
++                },
++            );
++        }
++        menu.separator().entry("Choose Image…", None, {
++            let key = key.clone();
++            let multi_workspace = multi_workspace.clone();
++            move |_, cx| {
++                let paths = cx.prompt_for_paths(PathPromptOptions {
++                    files: true,
++                    directories: false,
++                    multiple: false,
++                    prompt: Some("Choose Project Icon".into()),
++                });
++                let key = key.clone();
++                let multi_workspace = multi_workspace.clone();
++                cx.spawn(async move |cx| {
++                    let result = paths
++                        .await
++                        .map_err(anyhow::Error::from)
++                        .and_then(|result| result);
++                    cx.update(|cx| match result {
++                        Ok(paths) => {
++                            if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
++                                ProjectAppearances::update(
++                                    &key,
++                                    |appearance| appearance.icon = Some(ProjectIcon::File(path)),
++                                    multi_workspace,
++                                    cx,
++                                );
++                            }
++                        }
++                        Err(error) => report_error(
++                            &multi_workspace,
++                            format!("Could not choose a project icon: {error}"),
++                            cx,
++                        ),
++                    });
++                })
++                .detach();
++            }
++        })
++    })
++}
++
++fn menu_row(icon: AnyElement, label: &'static str, selected: bool) -> AnyElement {
++    h_flex()
++        .w_full()
++        .gap_2()
++        .child(icon)
++        .child(Label::new(label).flex_1())
++        .when(selected, |row| row.child(project_icon(IconName::Check)))
++        .into_any_element()
++}
++
++struct ProjectColorModal {
++    key: String,
++    multi_workspace: WeakEntity<MultiWorkspace>,
++    editor: Entity<Editor>,
++    invalid_color: bool,
++}
++
++impl EventEmitter<DismissEvent> for ProjectColorModal {}
++impl ModalView for ProjectColorModal {}
++
++impl Focusable for ProjectColorModal {
++    fn focus_handle(&self, cx: &App) -> FocusHandle {
++        self.editor.focus_handle(cx)
++    }
++}
++
++impl ProjectColorModal {
++    fn new(
++        key: String,
++        multi_workspace: WeakEntity<MultiWorkspace>,
++        color: u32,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) -> Self {
++        let editor = cx.new(|cx| {
++            let mut editor = Editor::single_line(window, cx);
++            editor.set_text(format!("#{color:06X}"), window, cx);
++            editor
++        });
++        Self {
++            key,
++            multi_workspace,
++            editor,
++            invalid_color: false,
++        }
++    }
++
++    fn save(&mut self, cx: &mut Context<Self>) {
++        let text = self.editor.read(cx).text(cx);
++        let text = text.trim();
++        let hex = text.strip_prefix('#').unwrap_or(text);
++        if hex.len() == 6
++            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
++            && let Ok(color) = u32::from_str_radix(hex, 16)
++        {
++            ProjectAppearances::update(
++                &self.key,
++                |appearance| appearance.color = Some(color),
++                self.multi_workspace.clone(),
++                cx,
++            );
++            cx.emit(DismissEvent);
++        } else {
++            self.invalid_color = true;
++            cx.notify();
++        }
++    }
++}
++
++impl Render for ProjectColorModal {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        v_flex()
++            .key_context("menu")
++            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
++            .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.save(cx)))
++            .elevation_2(cx)
++            .w_72()
++            .gap_3()
++            .p_3()
++            .child(Label::new("Custom Project Color"))
++            .child(
++                div()
++                    .p_2()
++                    .bg(cx.theme().colors().editor_background)
++                    .child(self.editor.clone()),
++            )
++            .when(self.invalid_color, |modal| {
++                modal.child(
++                    Label::new("Enter a six-digit hex color, such as #579BCD.").color(Color::Error),
++                )
++            })
++            .child(
++                h_flex()
++                    .justify_end()
++                    .gap_2()
++                    .child(
++                        Button::new("cancel", "Cancel")
++                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
++                    )
++                    .child(
++                        Button::new("save", "Save")
++                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
++                    ),
++            )
++    }
++}
+diff --git a/crates/sidebar/src/sidebar.rs b/crates/sidebar/src/sidebar.rs
+index 6e9e4304bc..227c0c3df2 100644
+--- a/crates/sidebar/src/sidebar.rs
++++ b/crates/sidebar/src/sidebar.rs
+@@ -1,3 +1,4 @@
++mod project_appearance;
+ mod thread_switcher;
+ 
+ use acp_thread::ThreadStatus;
+@@ -30,8 +31,8 @@ use feature_flags::{
+ };
+ use gpui::{
+     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
+-    FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
+-    TaskExt, WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
++    FocusHandle, Focusable, FontWeight, KeyContext, ListState, Modifiers, Pixels, Render,
++    SharedString, Task, TaskExt, WeakEntity, Window, WindowHandle, linear_color_stop,
+     linear_gradient, list, prelude::*, px,
+ };
+ use itertools::Itertools;
+@@ -57,7 +58,7 @@ use std::rc::Rc;
+ use std::sync::Arc;
+ use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
+ use ui::{
+-    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
++    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider,
+     HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
+     Scrollbars, Tab, ThreadItem, ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar,
+     prelude::*, render_modifiers, right_click_menu,
+@@ -991,6 +992,9 @@ impl Sidebar {
+             .detach();
+ 
+         AgentThreadWorktreeLabelFlag::watch(cx);
++        project_appearance::ProjectAppearances::init(cx);
++        cx.observe_global::<project_appearance::ProjectAppearances>(|_, cx| cx.notify())
++            .detach();
+ 
+         let mut previous_default_width =
+             AgentSettings::get_global(cx).threads_sidebar.default_width;
+@@ -2546,44 +2550,26 @@ impl Sidebar {
+         let key_for_focus = key.clone();
+ 
+         let color = cx.theme().colors();
+-        let sidebar_base_bg = if is_sticky {
+-            color.panel_background_for_overlay()
+-        } else {
+-            color.panel_background
+-        };
+-
+-        // The fade gradient renders as a visible patch on transparent windows,
+-        // so truncate the label instead.
+-        let opaque_window = cx.theme().window_background_appearance()
+-            == WindowBackgroundAppearance::Opaque
+-            && sidebar_base_bg.a >= 1.0;
+-
++        let (project_color, project_icon) = project_appearance::header_style(key, cx);
+         let label = if highlight_positions.is_empty() {
+             Label::new(label.clone())
++                .when(is_active, |this| this.weight(FontWeight::BOLD))
+                 .when(!is_active, |this| this.color(Color::Muted))
+-                .when(!opaque_window, |this| this.truncate())
++                .truncate()
+                 .into_any_element()
+         } else {
+             HighlightedLabel::new(label.clone(), highlight_positions.to_vec())
++                .when(is_active, |this| this.weight(FontWeight::BOLD))
+                 .when(!is_active, |this| this.color(Color::Muted))
+-                .when(!opaque_window, |this| this.truncate())
++                .truncate()
+                 .into_any_element()
+         };
+-
+-        let base_bg = color.background.blend(sidebar_base_bg);
+-
+-        let hover_solid = base_bg.blend(color.ghost_element_hover);
+-        let active_solid = base_bg.blend(color.ghost_element_active);
+-
+-        let group_name_for_gradient = group_name.clone();
+-        let gradient_overlay = move || {
+-            GradientFade::new(base_bg, hover_solid, active_solid)
+-                .width(px(92.0))
+-                .right(px(-2.0))
+-                .gradient_stop(0.7)
+-                .when(!has_filter, |this| {
+-                    this.group_name(group_name_for_gradient.clone())
+-                })
++        let project_gradient = |opacity| {
++            linear_gradient(
++                90.,
++                linear_color_stop(project_color.opacity(opacity), 0.),
++                linear_color_stop(project_color.opacity(0.), 1.),
++            )
+         };
+ 
+         let header = h_flex()
+@@ -2609,13 +2595,31 @@ impl Sidebar {
+                 this.hover(|s| s.bg(color.ghost_element_hover))
+                     .group_active(&group_name, |s| s.bg(color.ghost_element_active))
+             })
++            .when(is_active, |header| {
++                header
++                    .bg(project_gradient(0.24))
++                    .when(!has_filter, |header| {
++                        header
++                            .hover(|style| style.bg(project_gradient(0.32)))
++                            .group_active(&group_name, |style| style.bg(project_gradient(0.38)))
++                    })
++            })
+             .child(
+                 h_flex()
+                     .relative()
+                     .min_w_0()
+                     .w_full()
+                     .gap_1()
+-                    .child(label)
++                    .child(
++                        h_flex()
++                            .justify_center()
++                            .flex_none()
++                            .size_5()
++                            .rounded_sm()
++                            .bg(project_color.opacity(0.34))
++                            .child(project_icon),
++                    )
++                    .child(div().min_w_0().overflow_hidden().child(label))
+                     .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
+                         this.child(icon)
+                     })
+@@ -2670,34 +2674,24 @@ impl Sidebar {
+                         )
+                     }),
+             )
+-            .children(opaque_window.then(|| gradient_overlay()))
+             .child(
+                 h_flex()
+-                    .children(opaque_window.then(|| gradient_overlay()))
+-                    .child(
+-                        h_flex()
+-                            .gap_px()
+-                            .pr_1p5()
+-                            .child(self.render_new_thread_button(
+-                                ix,
+-                                id_prefix,
+-                                key,
+-                                &group_name,
+-                                cx,
+-                            ))
+-                            .child(self.render_project_header_ellipsis_menu(
+-                                ix,
+-                                id_prefix,
+-                                key,
+-                                is_active,
+-                                has_threads,
+-                                &group_name,
+-                                cx,
+-                            ))
+-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+-                                cx.stop_propagation();
+-                            }),
+-                    ),
++                    .flex_none()
++                    .gap_px()
++                    .pr_1p5()
++                    .child(self.render_new_thread_button(ix, id_prefix, key, &group_name, cx))
++                    .child(self.render_project_header_ellipsis_menu(
++                        ix,
++                        id_prefix,
++                        key,
++                        is_active,
++                        has_threads,
++                        &group_name,
++                        cx,
++                    ))
++                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
++                        cx.stop_propagation();
++                    }),
+             )
+             .on_mouse_down(gpui::MouseButton::Right, {
+                 let menu_handle = self
+@@ -3250,6 +3244,12 @@ impl Sidebar {
+                             )
+                             .selectable(!is_active);
+ 
++                        let menu = project_appearance::menu(
++                            menu.separator(),
++                            &project_group_key,
++                            multi_workspace.clone(),
++                        );
++
+                         let menu = if open_workspaces.is_empty() {
+                             menu
+                         } else {

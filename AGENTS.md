@@ -133,6 +133,7 @@ Other entities can then register a callback to handle these events by doing `cx.
 
 ## Build guidelines
 
+- Limit local Cargo builds, checks, and tests to four logical CPUs with `taskset`. Keep background checks at the configured default of one Cargo job. For release builds, use the three-job command in `CLAUDE.md`, which caps aggregate CPU usage at 300% and sets memory limits in a low-priority systemd user scope.
 - Use `./script/clippy` instead of `cargo clippy`
 - Scope builds, checks, and tests to the crates and targets affected by the change. Use package and target filters such as `cargo check -p <crate>`, and reuse incremental build artifacts when available. Run a full workspace or application build only when explicitly requested or required to verify the change.
 
