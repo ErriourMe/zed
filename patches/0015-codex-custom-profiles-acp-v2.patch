@@ -1,0 +1,209 @@
+From feea968f2a5f463c8146f4a98bea8d22c4ab5455 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Mon, 21 Dec 2026 22:43:26 +0300
+Subject: [PATCH] Prefer ACP v2 and load project MCP for custom Codex profiles
+
+---
+ crates/agent_servers/src/acp.rs             | 10 ++++-
+ crates/agent_servers/src/acp/project_mcp.rs | 47 ++++++++++++++++++++-
+ crates/agent_servers/src/acp/v1.rs          |  9 +++-
+ crates/agent_servers/src/acp/v2.rs          | 11 ++++-
+ 4 files changed, 70 insertions(+), 7 deletions(-)
+
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index f82a71931d..82c80eeb34 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -144,7 +144,8 @@ pub async fn connect(
+     default_config_options: HashMap<String, settings::AgentConfigOptionValue>,
+     cx: &mut AsyncApp,
+ ) -> Result<Rc<dyn acp_thread::AgentConnection>> {
+-    let negotiation_error = if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
++    let is_codex = project_mcp::is_codex(&agent_id, &command.command);
++    let negotiation_error = if is_codex || cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
+         match AcpV2Connection::stdio(
+             agent_id.clone(),
+             project.clone(),
+@@ -154,7 +155,12 @@ pub async fn connect(
+         )
+         .await
+         {
+-            Ok(connection) => return Ok(Rc::new(connection)),
++            Ok(connection) => {
++                if is_codex {
++                    log::info!("Connected to Codex over ACP v2");
++                }
++                return Ok(Rc::new(connection));
++            }
+             Err(error)
+                 if error.is::<UnsupportedVersion>() || error.is::<InvalidInitializeResponse>() =>
+             {
+diff --git a/crates/agent_servers/src/acp/project_mcp.rs b/crates/agent_servers/src/acp/project_mcp.rs
+index 514e393747..17d1f5256f 100644
+--- a/crates/agent_servers/src/acp/project_mcp.rs
++++ b/crates/agent_servers/src/acp/project_mcp.rs
+@@ -140,14 +140,57 @@ impl ProjectMcpFile {
+     }
+ }
+ 
+-pub(super) fn load(
++pub(super) fn is_codex(
+     agent_id: &AgentId,
++    command: &project::agent_server_store::AgentServerCommand,
++) -> bool {
++    if agent_id.as_ref() == crate::custom::CODEX_ID {
++        return true;
++    }
++
++    match command.path.file_stem().and_then(|name| name.to_str()) {
++        Some("codex-acp") => true,
++        Some("npx") => {
++            let package = match command.args.as_slice() {
++                [package] => package,
++                [flag, package] if flag == "-y" || flag == "--yes" => package,
++                _ => return false,
++            };
++            const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
++            package == CODEX_ACP_PACKAGE
++                || package
++                    .strip_prefix(CODEX_ACP_PACKAGE)
++                    .is_some_and(|suffix| {
++                        suffix
++                            .strip_prefix('@')
++                            .is_some_and(|version| !version.is_empty())
++                    })
++        }
++        _ => false,
++    }
++}
++
++#[test]
++fn recognizes_codex_with_a_custom_profile() {
++    let custom = AgentId::new("Codex Niemand");
++    let mut command = project::agent_server_store::AgentServerCommand {
++        path: "/tools/npx".into(),
++        args: vec!["-y".into(), "@agentclientprotocol/codex-acp@2.14.1".into()],
++        env: None,
++    };
++    assert!(is_codex(&custom, &command));
++    command.args[1] = "@agentclientprotocol/codex-acp-other".into();
++    assert!(!is_codex(&custom, &command));
++    assert!(is_codex(&AgentId::new(crate::custom::CODEX_ID), &command));
++}
++
++pub(super) fn load(
+     project: &Entity<Project>,
+     work_dirs: &PathList,
+     cx: &mut App,
+ ) -> Option<Task<Option<ProjectMcpFile>>> {
+     let project = project.read(cx);
+-    if agent_id.as_ref() != crate::custom::CODEX_ID || !project.is_local() {
++    if !project.is_local() {
+         return None;
+     }
+     let Some(cwd) = work_dirs.ordered_paths().next() else {
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 3915796b03..35cf9fa285 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -76,6 +76,7 @@ async fn close_session_and_drain(
+ 
+ pub struct AcpConnection {
+     id: AgentId,
++    is_codex: bool,
+     telemetry_id: SharedString,
+     agent_version: Option<SharedString>,
+     connection: ConnectionTo<Agent>,
+@@ -587,6 +588,7 @@ impl AcpConnection {
+             installation_lease,
+         } = command;
+         let original_command = command.clone();
++        let is_codex = super::project_mcp::is_codex(&agent_id, &command);
+         let transport::StdioProcess {
+             child,
+             incoming,
+@@ -766,6 +768,7 @@ impl AcpConnection {
+             .then_some(auth_status);
+         let result = Self {
+             id: agent_id,
++            is_codex,
+             auth_methods,
+             auth_status,
+             agent_server_store,
+@@ -816,6 +819,7 @@ impl AcpConnection {
+ 
+         Self {
+             id: agent_id,
++            is_codex: false,
+             telemetry_id: "test".into(),
+             agent_version: None,
+             connection,
+@@ -865,7 +869,10 @@ impl AcpConnection {
+                 mcp_server(name.clone(), configuration, capabilities)
+             })
+             .collect();
+-        let Some(file_servers) = super::project_mcp::load(&self.id, project, work_dirs, cx) else {
++        if !self.is_codex {
++            return Task::ready(servers);
++        }
++        let Some(file_servers) = super::project_mcp::load(project, work_dirs, cx) else {
+             return Task::ready(servers);
+         };
+         let http = capabilities.http;
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 89a7c9c77a..f260ce0d4c 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -196,6 +196,7 @@ fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
+ /// An ACP v2 backend with auth, initial sessions/config and receipt-driven prompts.
+ pub struct AcpV2Connection {
+     id: AgentId,
++    is_codex: bool,
+     connection: V2ConnectionTo<Agent>,
+     initialize_request: acp::InitializeRequest,
+     initialize_response: acp::InitializeResponse,
+@@ -237,6 +238,7 @@ impl AcpV2Connection {
+             command,
+             installation_lease,
+         } = command;
++        let is_codex = super::project_mcp::is_codex(&agent_id, &command);
+         let transport::StdioProcess {
+             child,
+             incoming,
+@@ -295,7 +297,7 @@ impl AcpV2Connection {
+         .boxed_local();
+         let result = runtime::race_startup(initialized, status, drained, &debug_log, cx).await;
+         drop(startup_runtime);
+-        let (connection, status, drained) =
++        let (mut connection, status, drained) =
+             result.map_err(|error| super::initialization_error(error, &debug_log))?;
+         let mut runtime = connection.runtime.borrow_mut();
+         let owned = runtime
+@@ -311,6 +313,7 @@ impl AcpV2Connection {
+             cx,
+         ));
+         drop(runtime);
++        connection.is_codex = is_codex;
+         Ok(connection)
+     }
+ 
+@@ -453,6 +456,7 @@ impl AcpV2Connection {
+             .then_some(auth_status);
+         let result = Self {
+             id,
++            is_codex: false,
+             connection,
+             initialize_request,
+             initialize_response,
+@@ -1166,7 +1170,10 @@ impl AcpV2Connection {
+         cx: &mut App,
+         run: impl FnOnce(Vec<acp::McpServer>, &mut App) -> Task<Result<T>> + 'static,
+     ) -> Task<Result<T>> {
+-        let Some(file_servers) = super::project_mcp::load(&self.id, project, work_dirs, cx) else {
++        if !self.is_codex {
++            return run(Vec::new(), cx);
++        }
++        let Some(file_servers) = super::project_mcp::load(project, work_dirs, cx) else {
+             return run(Vec::new(), cx);
+         };
+         let configured = mcp_configurations_for_project(project, cx)

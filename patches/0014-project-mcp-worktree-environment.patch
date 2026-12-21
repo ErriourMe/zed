@@ -1,0 +1,187 @@
+From 3952475525eef502619ed13a347332d71d0923fb Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Mon, 21 Dec 2026 22:39:16 +0300
+Subject: [PATCH] Resolve project MCP executables with the worktree environment
+
+---
+ crates/agent_servers/src/acp/project_mcp.rs | 52 +++++++++++++++++++--
+ crates/agent_servers/src/acp/v1.rs          |  9 +---
+ crates/agent_servers/src/acp/v2.rs          | 50 +++++++++-----------
+ 3 files changed, 72 insertions(+), 39 deletions(-)
+
+diff --git a/crates/agent_servers/src/acp/project_mcp.rs b/crates/agent_servers/src/acp/project_mcp.rs
+index 93189c0c09..514e393747 100644
+--- a/crates/agent_servers/src/acp/project_mcp.rs
++++ b/crates/agent_servers/src/acp/project_mcp.rs
+@@ -107,12 +107,45 @@ fn project_servers_respect_settings_and_capabilities() {
+     assert!(parse("{", true, &[], resolve).is_empty());
+ }
+ 
++pub(super) struct ProjectMcpFile {
++    text: String,
++    cwd: PathBuf,
++    path: Option<std::ffi::OsString>,
++}
++
++impl ProjectMcpFile {
++    pub(super) fn servers(
++        self,
++        stdio: bool,
++        http: bool,
++        configured: &[String],
++    ) -> Vec<acp::McpServer> {
++        let servers = parse(&self.text, http, configured, |command| {
++            if !stdio {
++                return None;
++            }
++            match which::which_in(command, self.path.as_deref(), &self.cwd) {
++                Ok(command) => Some(command),
++                Err(_) => {
++                    log::warn!("Could not find a project MCP executable in the project PATH");
++                    None
++                }
++            }
++        });
++        log::info!(
++            "Loaded {} MCP servers from project .mcp.json",
++            servers.len()
++        );
++        servers
++    }
++}
++
+ pub(super) fn load(
+     agent_id: &AgentId,
+     project: &Entity<Project>,
+     work_dirs: &PathList,
+     cx: &mut App,
+-) -> Option<Task<Option<(String, PathBuf)>>> {
++) -> Option<Task<Option<ProjectMcpFile>>> {
+     let project = project.read(cx);
+     if agent_id.as_ref() != crate::custom::CODEX_ID || !project.is_local() {
+         return None;
+@@ -126,6 +159,7 @@ pub(super) fn load(
+     else {
+         return None;
+     };
++    let environment = project.environment().clone();
+     let store = project.worktree_store();
+     let fs = project.fs().clone();
+     let id = root.read(cx).id();
+@@ -133,16 +167,24 @@ pub(super) fn load(
+         return None;
+     };
+     if !trust.update(cx, |trust, cx| trust.can_trust(&store, id, cx)) {
++        log::debug!("Skipped .mcp.json for an untrusted worktree");
+         return None;
+     }
+-    let path = cwd.join(".mcp.json");
++    let environment = environment.update(cx, |environment, cx| {
++        environment.worktree_environment(root, cx)
++    });
++    let config_file = cwd.join(".mcp.json");
+     let cwd = cwd.clone();
+     Some(cx.background_executor().spawn(async move {
+-        let meta = fs.metadata(&path).await.ok()??;
++        let meta = fs.metadata(&config_file).await.ok()??;
+         if meta.is_symlink || meta.is_dir || meta.is_fifo || meta.len > 1024 * 1024 {
+             return None;
+         }
+-        let text = fs.load(&path).await.ok()?;
+-        Some((text, cwd))
++        let text = fs.load(&config_file).await.ok()?;
++        let path = environment
++            .await
++            .and_then(|env| env.get("PATH").map(std::ffi::OsString::from))
++            .or_else(|| std::env::var_os("PATH"));
++        Some(ProjectMcpFile { text, cwd, path })
+     }))
+ }
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 1d550729ba..3915796b03 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -871,13 +871,8 @@ impl AcpConnection {
+         let http = capabilities.http;
+         let configured: Vec<_> = configurations.into_iter().map(|(name, _)| name).collect();
+         cx.background_executor().spawn(async move {
+-            if let Some((text, cwd)) = file_servers.await {
+-                servers.extend(super::project_mcp::parse(
+-                    &text,
+-                    http,
+-                    &configured,
+-                    |command| which::which_in(command, std::env::var_os("PATH"), &cwd).ok(),
+-                ));
++            if let Some(file) = file_servers.await {
++                servers.extend(file.servers(true, http, &configured));
+             }
+             servers
+         })
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 5d120a9725..89a7c9c77a 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -1182,40 +1182,36 @@ impl AcpV2Connection {
+         let stdio = capabilities.is_some_and(|mcp| mcp.stdio.is_some());
+         let http = capabilities.is_some_and(|mcp| mcp.http.is_some());
+         let servers = cx.background_executor().spawn(async move {
+-            let Some((text, cwd)) = file_servers.await else {
++            let Some(file) = file_servers.await else {
+                 return Vec::new();
+             };
+             use agent_client_protocol::v1::schema::McpServer;
+-            super::project_mcp::parse(&text, http, &configured, |command| {
+-                stdio
+-                    .then(|| which::which_in(command, std::env::var_os("PATH"), &cwd).ok())
+-                    .flatten()
+-            })
+-            .into_iter()
+-            .filter_map(|server| match server {
+-                McpServer::Stdio(server) => Some(acp::McpServer::Stdio(
+-                    acp::McpServerStdio::new(server.name, server.command)
+-                        .args(server.args)
+-                        .env(
++            file.servers(stdio, http, &configured)
++                .into_iter()
++                .filter_map(|server| match server {
++                    McpServer::Stdio(server) => Some(acp::McpServer::Stdio(
++                        acp::McpServerStdio::new(server.name, server.command)
++                            .args(server.args)
++                            .env(
++                                server
++                                    .env
++                                    .into_iter()
++                                    .map(|var| acp::EnvVariable::new(var.name, var.value))
++                                    .collect(),
++                            ),
++                    )),
++                    McpServer::Http(server) => Some(acp::McpServer::Http(
++                        acp::McpServerHttp::new(server.name, server.url).headers(
+                             server
+-                                .env
++                                .headers
+                                 .into_iter()
+-                                .map(|var| acp::EnvVariable::new(var.name, var.value))
++                                .map(|header| acp::HttpHeader::new(header.name, header.value))
+                                 .collect(),
+                         ),
+-                )),
+-                McpServer::Http(server) => Some(acp::McpServer::Http(
+-                    acp::McpServerHttp::new(server.name, server.url).headers(
+-                        server
+-                            .headers
+-                            .into_iter()
+-                            .map(|header| acp::HttpHeader::new(header.name, header.value))
+-                            .collect(),
+-                    ),
+-                )),
+-                _ => None,
+-            })
+-            .collect()
++                    )),
++                    _ => None,
++                })
++                .collect()
+         });
+         cx.spawn(async move |cx| {
+             let servers = servers.await;
