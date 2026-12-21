@@ -1,0 +1,679 @@
+From 292399c6c061a55b7f1dfb7bec7c14003dd16e75 Mon Sep 17 00:00:00 2001
+From: ErriourMe <erriour.me@gmail.com>
+Date: Mon, 21 Dec 2026 22:21:05 +0300
+Subject: [PATCH] Forward project MCP servers to Codex over both ACP versions
+
+---
+ Cargo.lock                                    |   1 +
+ crates/agent_servers/Cargo.toml               |   1 +
+ crates/agent_servers/src/acp.rs               |   1 +
+ .../src/acp/{v1 => }/project_mcp.rs           |  65 ++-
+ crates/agent_servers/src/acp/v1.rs            |  38 +-
+ crates/agent_servers/src/acp/v2.rs            | 421 +++++++++++-------
+ 6 files changed, 337 insertions(+), 190 deletions(-)
+ rename crates/agent_servers/src/acp/{v1 => }/project_mcp.rs (61%)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ea10ca6d2d..45e4424b4f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -411,6 +411,7 @@ dependencies = [
+  "util",
+  "uuid",
+  "watch",
++ "which",
+  "zed_credentials_provider",
+ ]
+ 
+diff --git a/crates/agent_servers/Cargo.toml b/crates/agent_servers/Cargo.toml
+index 6213fdb776..6d7b37328a 100644
+--- a/crates/agent_servers/Cargo.toml
++++ b/crates/agent_servers/Cargo.toml
+@@ -52,6 +52,7 @@ remote.workspace = true
+ reqwest_client = { workspace = true, optional = true }
+ serde.workspace = true
+ serde_json.workspace = true
++which.workspace = true
+ settings.workspace = true
+ task.workspace = true
+ tempfile = { workspace = true, optional = true }
+diff --git a/crates/agent_servers/src/acp.rs b/crates/agent_servers/src/acp.rs
+index 20fbafc004..f82a71931d 100644
+--- a/crates/agent_servers/src/acp.rs
++++ b/crates/agent_servers/src/acp.rs
+@@ -1,5 +1,6 @@
+ mod auth_status;
+ mod debug_log;
++mod project_mcp;
+ mod runtime;
+ mod session_updates;
+ mod terminal_updates;
+diff --git a/crates/agent_servers/src/acp/v1/project_mcp.rs b/crates/agent_servers/src/acp/project_mcp.rs
+similarity index 61%
+rename from crates/agent_servers/src/acp/v1/project_mcp.rs
+rename to crates/agent_servers/src/acp/project_mcp.rs
+index 3c367f3cf5..93189c0c09 100644
+--- a/crates/agent_servers/src/acp/v1/project_mcp.rs
++++ b/crates/agent_servers/src/acp/project_mcp.rs
+@@ -1,4 +1,10 @@
+-use super::acp;
++use agent_client_protocol::v1::schema as acp;
++use gpui::{App, Entity, Task};
++use project::AgentId;
++use project::Project;
++use std::path::PathBuf;
++use util::path_list::PathList;
++
+ use serde::Deserialize;
+ use std::collections::BTreeMap;
+ 
+@@ -21,7 +27,12 @@ struct Server {
+     disabled: bool,
+ }
+ 
+-pub(super) fn parse(text: &str, http: bool, configured: &[String]) -> Vec<acp::McpServer> {
++pub(super) fn parse(
++    text: &str,
++    http: bool,
++    configured: &[String],
++    resolve: impl Fn(&str) -> Option<PathBuf>,
++) -> Vec<acp::McpServer> {
+     let Ok(file) = serde_json::from_str::<File>(text) else {
+         log::warn!("Invalid .mcp.json, expected a mcpServers object");
+         return Vec::new();
+@@ -39,7 +50,7 @@ pub(super) fn parse(text: &str, http: bool, configured: &[String]) -> Vec<acp::M
+             match (server.transport.as_deref(), server.command, server.url) {
+                 (None | Some("stdio"), Some(command), None) if !command.trim().is_empty() => {
+                     Some(acp::McpServer::Stdio(
+-                        acp::McpServerStdio::new(name, std::path::PathBuf::from(command))
++                        acp::McpServerStdio::new(name, resolve(&command)?)
+                             .args(server.args)
+                             .env(
+                                 server
+@@ -80,16 +91,58 @@ fn project_servers_respect_settings_and_capabilities() {
+         "unknown":{"type":"other","command":"ignored"}
+     }}"#;
+     let configured = ["existing".to_string()];
+-    let servers = parse(text, false, &configured);
++    let resolve = |command: &str| Some(PathBuf::from("/tools").join(command));
++    let servers = parse(text, false, &configured, resolve);
+     assert_eq!(servers.len(), 1);
+     let Some(acp::McpServer::Stdio(server)) = servers.first() else {
+         panic!()
+     };
++    assert_eq!(server.command, PathBuf::from("/tools/node"));
+     assert_eq!(server.args, ["server.js"]);
+     assert_eq!(server.env, [acp::EnvVariable::new("MODE", "test")]);
+     assert!(matches!(
+-        parse(text, true, &configured).as_slice(),
++        parse(text, true, &configured, resolve).as_slice(),
+         [acp::McpServer::Stdio(_), acp::McpServer::Http(_)]
+     ));
+-    assert!(parse("{", true, &[]).is_empty());
++    assert!(parse("{", true, &[], resolve).is_empty());
++}
++
++pub(super) fn load(
++    agent_id: &AgentId,
++    project: &Entity<Project>,
++    work_dirs: &PathList,
++    cx: &mut App,
++) -> Option<Task<Option<(String, PathBuf)>>> {
++    let project = project.read(cx);
++    if agent_id.as_ref() != crate::custom::CODEX_ID || !project.is_local() {
++        return None;
++    }
++    let Some(cwd) = work_dirs.ordered_paths().next() else {
++        return None;
++    };
++    let Some(root) = project
++        .visible_worktrees(cx)
++        .find(|tree| tree.read(cx).abs_path().as_ref() == cwd.as_path())
++    else {
++        return None;
++    };
++    let store = project.worktree_store();
++    let fs = project.fs().clone();
++    let id = root.read(cx).id();
++    let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) else {
++        return None;
++    };
++    if !trust.update(cx, |trust, cx| trust.can_trust(&store, id, cx)) {
++        return None;
++    }
++    let path = cwd.join(".mcp.json");
++    let cwd = cwd.clone();
++    Some(cx.background_executor().spawn(async move {
++        let meta = fs.metadata(&path).await.ok()??;
++        if meta.is_symlink || meta.is_dir || meta.is_fifo || meta.len > 1024 * 1024 {
++            return None;
++        }
++        let text = fs.load(&path).await.ok()?;
++        Some((text, cwd))
++    }))
+ }
+diff --git a/crates/agent_servers/src/acp/v1.rs b/crates/agent_servers/src/acp/v1.rs
+index 769e7b8f8f..1d550729ba 100644
+--- a/crates/agent_servers/src/acp/v1.rs
++++ b/crates/agent_servers/src/acp/v1.rs
+@@ -1,5 +1,3 @@
+-mod project_mcp;
+-
+ use super::auth_status::{
+     ConnectionAuthStatus, from_v1 as auth_status_from_v1, update_v1 as handle_auth_status_update,
+ };
+@@ -867,39 +865,19 @@ impl AcpConnection {
+                 mcp_server(name.clone(), configuration, capabilities)
+             })
+             .collect();
+-        let project = project.read(cx);
+-        if self.id.as_ref() != crate::custom::CODEX_ID || !project.is_local() {
+-            return Task::ready(servers);
+-        }
+-        let Some(cwd) = work_dirs.ordered_paths().next() else {
++        let Some(file_servers) = super::project_mcp::load(&self.id, project, work_dirs, cx) else {
+             return Task::ready(servers);
+         };
+-        let Some(root) = project
+-            .visible_worktrees(cx)
+-            .find(|tree| tree.read(cx).abs_path().as_ref() == cwd.as_path())
+-        else {
+-            return Task::ready(servers);
+-        };
+-        let store = project.worktree_store();
+-        let fs = project.fs().clone();
+-        let id = root.read(cx).id();
+-        let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) else {
+-            return Task::ready(servers);
+-        };
+-        if !trust.update(cx, |trust, cx| trust.can_trust(&store, id, cx)) {
+-            return Task::ready(servers);
+-        }
+-        let path = cwd.join(".mcp.json");
+         let http = capabilities.http;
+         let configured: Vec<_> = configurations.into_iter().map(|(name, _)| name).collect();
+         cx.background_executor().spawn(async move {
+-            if let Ok(Some(meta)) = fs.metadata(&path).await
+-                && !meta.is_symlink
+-                && !meta.is_dir
+-                && !meta.is_fifo
+-                && let Ok(text) = fs.load(&path).await
+-            {
+-                servers.extend(project_mcp::parse(&text, http, &configured));
++            if let Some((text, cwd)) = file_servers.await {
++                servers.extend(super::project_mcp::parse(
++                    &text,
++                    http,
++                    &configured,
++                    |command| which::which_in(command, std::env::var_os("PATH"), &cwd).ok(),
++                ));
+             }
+             servers
+         })
+diff --git a/crates/agent_servers/src/acp/v2.rs b/crates/agent_servers/src/acp/v2.rs
+index 0c31c4f20c..5d120a9725 100644
+--- a/crates/agent_servers/src/acp/v2.rs
++++ b/crates/agent_servers/src/acp/v2.rs
+@@ -1007,6 +1007,222 @@ impl AcpV2Connection {
+         owner.ensure_ready(owner.thread.entity_id(), sessions.get(root_id))
+     }
+ 
++    fn new_session_with_mcp(
++        self: Rc<Self>,
++        project: Entity<Project>,
++        work_dirs: PathList,
++        project_servers: Vec<acp::McpServer>,
++        cx: &mut App,
++    ) -> Task<Result<Entity<AcpThread>>> {
++        let path_style = project.read(cx).path_style(cx);
++        let mut context = match self.session_context(
++            mcp_configurations_for_project(&project, cx),
++            &work_dirs,
++            |path| path_style.is_absolute(path),
++        ) {
++            Ok(context) => context,
++            Err(error) => return Task::ready(Err(error)),
++        };
++        context.mcp_servers.extend(project_servers);
++        let mut request = acp::NewSessionRequest::new(context.cwd.clone())
++            .additional_directories(context.additional_directories.clone())
++            .mcp_servers(context.mcp_servers.clone());
++        if self.supports_initial_config_options(cx) {
++            // `apply_new_session_defaults` still runs after creation, so defaults the agent
++            // ignored here (for example, ones that depend on another option) get another chance.
++            request = request.config_options(self.initial_config_options(cx));
++        }
++        let request = self.connection.prepare_request(request);
++        let request_id = request.id().clone();
++        let (response, applied) = Self::ordered_prepared_response(
++            &self.connection,
++            &self.dispatch_tx,
++            request,
++            {
++                let dispatch_tx = self.dispatch_tx.clone();
++                let request_id = request_id.clone();
++                move || {
++                    enqueue_notification(&dispatch_tx, request_id, begin_session_creation);
++                    Ok(())
++                }
++            },
++            |response| Some(response.session_id.clone()),
++        );
++        let response = {
++            let dispatch_tx = self.dispatch_tx.clone();
++            async move {
++                let response = response.await?;
++                drain_foreground_queue(&dispatch_tx).await?;
++                Ok(response)
++            }
++            .boxed_local()
++        };
++        let response = Self::apply_ordered_response(
++            response,
++            applied,
++            &self.dispatch_tx,
++            {
++                let this = self.clone();
++                let request_id = request_id.clone();
++                move |response, cx| {
++                    let session_id = response.session_id.clone();
++                    let notifications = this
++                        .pending_session_updates
++                        .borrow_mut()
++                        .take(&request_id, &session_id);
++                    let notifications = match notifications {
++                        Ok(notifications) => notifications,
++                        Err(error) => {
++                            enqueue_notification(
++                                &this.dispatch_tx,
++                                (session_id, this.connection.clone()),
++                                close_undelivered_session,
++                            );
++                            return Err(error);
++                        }
++                    };
++                    let thread = cx.update(|cx| {
++                        this.create_session_thread(session_id.clone(), project, context, None, cx)
++                    })?;
++                    let result = (|| {
++                        for notification in notifications {
++                            // Traffic for the new session's subagents goes to their own threads,
++                            // which the announcements before it created.
++                            let target = this
++                                .sessions
++                                .borrow()
++                                .get(&notification.session_id)
++                                .map(|session| session.thread.clone())
++                                .with_context(|| {
++                                    format!(
++                                        "Session update for unannounced session {}",
++                                        notification.session_id
++                                    )
++                                })?;
++                            apply_v2_session_notification(
++                                notification,
++                                &target,
++                                &this.sessions,
++                                cx,
++                            )?;
++                        }
++                        cx.update(|cx| {
++                            this.apply_initial_state(
++                                &thread,
++                                response.config_options,
++                                response.available_commands,
++                                cx,
++                            )
++                        })
++                    })();
++                    if let Err(error) = result {
++                        this.remove_session(&session_id, thread.entity_id());
++                        enqueue_notification(
++                            &this.dispatch_tx,
++                            (session_id, this.connection.clone()),
++                            close_undelivered_session,
++                        );
++                        return Err(error);
++                    }
++                    Ok(thread)
++                }
++            },
++            cx,
++        );
++        let cleanup = util::defer({
++            let dispatch_tx = self.dispatch_tx.clone();
++            move || enqueue_notification(&dispatch_tx, request_id, finish_session_creation)
++        });
++        cx.spawn(async move |cx| {
++            let thread = {
++                let _cleanup = cleanup;
++                response.await?
++            };
++            let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
++            let abandoned = util::defer({
++                let this = self.clone();
++                let thread_id = thread.entity_id();
++                move || {
++                    this.remove_session(&session_id, thread_id);
++                    enqueue_notification(
++                        &this.dispatch_tx,
++                        (session_id, this.connection.clone()),
++                        close_undelivered_session,
++                    );
++                }
++            });
++            // Further requests must follow the creation acknowledgement, not await
++            // later SDK traffic inside its ordered response callback.
++            self.apply_new_session_defaults(&thread, cx).await?;
++            abandoned.abort();
++            Ok(thread)
++        })
++    }
++
++    fn with_project_mcp<T: 'static>(
++        &self,
++        project: &Entity<Project>,
++        work_dirs: &PathList,
++        cx: &mut App,
++        run: impl FnOnce(Vec<acp::McpServer>, &mut App) -> Task<Result<T>> + 'static,
++    ) -> Task<Result<T>> {
++        let Some(file_servers) = super::project_mcp::load(&self.id, project, work_dirs, cx) else {
++            return run(Vec::new(), cx);
++        };
++        let configured = mcp_configurations_for_project(project, cx)
++            .into_iter()
++            .map(|(name, _)| name)
++            .collect::<Vec<_>>();
++        let capabilities = self
++            .initialize_response
++            .capabilities
++            .session
++            .as_ref()
++            .and_then(|session| session.mcp.as_ref());
++        let stdio = capabilities.is_some_and(|mcp| mcp.stdio.is_some());
++        let http = capabilities.is_some_and(|mcp| mcp.http.is_some());
++        let servers = cx.background_executor().spawn(async move {
++            let Some((text, cwd)) = file_servers.await else {
++                return Vec::new();
++            };
++            use agent_client_protocol::v1::schema::McpServer;
++            super::project_mcp::parse(&text, http, &configured, |command| {
++                stdio
++                    .then(|| which::which_in(command, std::env::var_os("PATH"), &cwd).ok())
++                    .flatten()
++            })
++            .into_iter()
++            .filter_map(|server| match server {
++                McpServer::Stdio(server) => Some(acp::McpServer::Stdio(
++                    acp::McpServerStdio::new(server.name, server.command)
++                        .args(server.args)
++                        .env(
++                            server
++                                .env
++                                .into_iter()
++                                .map(|var| acp::EnvVariable::new(var.name, var.value))
++                                .collect(),
++                        ),
++                )),
++                McpServer::Http(server) => Some(acp::McpServer::Http(
++                    acp::McpServerHttp::new(server.name, server.url).headers(
++                        server
++                            .headers
++                            .into_iter()
++                            .map(|header| acp::HttpHeader::new(header.name, header.value))
++                            .collect(),
++                    ),
++                )),
++                _ => None,
++            })
++            .collect()
++        });
++        cx.spawn(async move |cx| {
++            let servers = servers.await;
++            cx.update(|cx| run(servers, cx)).await
++        })
++    }
++
+     fn open_session(
+         self: Rc<Self>,
+         session_id: acp::SessionId,
+@@ -1015,6 +1231,32 @@ impl AcpV2Connection {
+         title: Option<SharedString>,
+         replay_history: bool,
+         cx: &mut App,
++    ) -> Task<Result<Entity<AcpThread>>> {
++        let this = self.clone();
++        let session_project = project.clone();
++        let session_dirs = work_dirs.clone();
++        self.with_project_mcp(&project, &work_dirs, cx, move |project_servers, cx| {
++            this.open_session_with_mcp(
++                session_id,
++                session_project,
++                session_dirs,
++                title,
++                replay_history,
++                project_servers,
++                cx,
++            )
++        })
++    }
++
++    fn open_session_with_mcp(
++        self: Rc<Self>,
++        session_id: acp::SessionId,
++        project: Entity<Project>,
++        work_dirs: PathList,
++        title: Option<SharedString>,
++        replay_history: bool,
++        project_servers: Vec<acp::McpServer>,
++        cx: &mut App,
+     ) -> Task<Result<Entity<AcpThread>>> {
+         if is_connection_closed(&self.connection) {
+             return Task::ready(Err(anyhow!("Agent connection is closed")));
+@@ -1025,7 +1267,7 @@ impl AcpV2Connection {
+             )));
+         }
+         let path_style = project.read(cx).path_style(cx);
+-        let context = match self.session_context(
++        let mut context = match self.session_context(
+             mcp_configurations_for_project(&project, cx),
+             &work_dirs,
+             |path| path_style.is_absolute(path),
+@@ -1033,6 +1275,7 @@ impl AcpV2Connection {
+             Ok(context) => context,
+             Err(error) => return Task::ready(Err(error)),
+         };
++        context.mcp_servers.extend(project_servers);
+         let existing = self.session_owners.borrow().get(&session_id).map(|owner| {
+             (
+                 owner.thread.clone(),
+@@ -1390,147 +1633,11 @@ impl AgentConnection for AcpV2Connection {
+         work_dirs: PathList,
+         cx: &mut App,
+     ) -> Task<Result<Entity<AcpThread>>> {
+-        let path_style = project.read(cx).path_style(cx);
+-        let context = match self.session_context(
+-            mcp_configurations_for_project(&project, cx),
+-            &work_dirs,
+-            |path| path_style.is_absolute(path),
+-        ) {
+-            Ok(context) => context,
+-            Err(error) => return Task::ready(Err(error)),
+-        };
+-        let mut request = acp::NewSessionRequest::new(context.cwd.clone())
+-            .additional_directories(context.additional_directories.clone())
+-            .mcp_servers(context.mcp_servers.clone());
+-        if self.supports_initial_config_options(cx) {
+-            // `apply_new_session_defaults` still runs after creation, so defaults the agent
+-            // ignored here (for example, ones that depend on another option) get another chance.
+-            request = request.config_options(self.initial_config_options(cx));
+-        }
+-        let request = self.connection.prepare_request(request);
+-        let request_id = request.id().clone();
+-        let (response, applied) = Self::ordered_prepared_response(
+-            &self.connection,
+-            &self.dispatch_tx,
+-            request,
+-            {
+-                let dispatch_tx = self.dispatch_tx.clone();
+-                let request_id = request_id.clone();
+-                move || {
+-                    enqueue_notification(&dispatch_tx, request_id, begin_session_creation);
+-                    Ok(())
+-                }
+-            },
+-            |response| Some(response.session_id.clone()),
+-        );
+-        let response = {
+-            let dispatch_tx = self.dispatch_tx.clone();
+-            async move {
+-                let response = response.await?;
+-                drain_foreground_queue(&dispatch_tx).await?;
+-                Ok(response)
+-            }
+-            .boxed_local()
+-        };
+-        let response = Self::apply_ordered_response(
+-            response,
+-            applied,
+-            &self.dispatch_tx,
+-            {
+-                let this = self.clone();
+-                let request_id = request_id.clone();
+-                move |response, cx| {
+-                    let session_id = response.session_id.clone();
+-                    let notifications = this
+-                        .pending_session_updates
+-                        .borrow_mut()
+-                        .take(&request_id, &session_id);
+-                    let notifications = match notifications {
+-                        Ok(notifications) => notifications,
+-                        Err(error) => {
+-                            enqueue_notification(
+-                                &this.dispatch_tx,
+-                                (session_id, this.connection.clone()),
+-                                close_undelivered_session,
+-                            );
+-                            return Err(error);
+-                        }
+-                    };
+-                    let thread = cx.update(|cx| {
+-                        this.create_session_thread(session_id.clone(), project, context, None, cx)
+-                    })?;
+-                    let result = (|| {
+-                        for notification in notifications {
+-                            // Traffic for the new session's subagents goes to their own threads,
+-                            // which the announcements before it created.
+-                            let target = this
+-                                .sessions
+-                                .borrow()
+-                                .get(&notification.session_id)
+-                                .map(|session| session.thread.clone())
+-                                .with_context(|| {
+-                                    format!(
+-                                        "Session update for unannounced session {}",
+-                                        notification.session_id
+-                                    )
+-                                })?;
+-                            apply_v2_session_notification(
+-                                notification,
+-                                &target,
+-                                &this.sessions,
+-                                cx,
+-                            )?;
+-                        }
+-                        cx.update(|cx| {
+-                            this.apply_initial_state(
+-                                &thread,
+-                                response.config_options,
+-                                response.available_commands,
+-                                cx,
+-                            )
+-                        })
+-                    })();
+-                    if let Err(error) = result {
+-                        this.remove_session(&session_id, thread.entity_id());
+-                        enqueue_notification(
+-                            &this.dispatch_tx,
+-                            (session_id, this.connection.clone()),
+-                            close_undelivered_session,
+-                        );
+-                        return Err(error);
+-                    }
+-                    Ok(thread)
+-                }
+-            },
+-            cx,
+-        );
+-        let cleanup = util::defer({
+-            let dispatch_tx = self.dispatch_tx.clone();
+-            move || enqueue_notification(&dispatch_tx, request_id, finish_session_creation)
+-        });
+-        cx.spawn(async move |cx| {
+-            let thread = {
+-                let _cleanup = cleanup;
+-                response.await?
+-            };
+-            let session_id = cx.update(|cx| thread.read(cx).session_id().clone());
+-            let abandoned = util::defer({
+-                let this = self.clone();
+-                let thread_id = thread.entity_id();
+-                move || {
+-                    this.remove_session(&session_id, thread_id);
+-                    enqueue_notification(
+-                        &this.dispatch_tx,
+-                        (session_id, this.connection.clone()),
+-                        close_undelivered_session,
+-                    );
+-                }
+-            });
+-            // Further requests must follow the creation acknowledgement, not await
+-            // later SDK traffic inside its ordered response callback.
+-            self.apply_new_session_defaults(&thread, cx).await?;
+-            abandoned.abort();
+-            Ok(thread)
++        let this = self.clone();
++        let session_project = project.clone();
++        let session_dirs = work_dirs.clone();
++        self.with_project_mcp(&project, &work_dirs, cx, move |project_servers, cx| {
++            this.new_session_with_mcp(session_project, session_dirs, project_servers, cx)
+         })
+     }
+ 
+@@ -1589,18 +1696,24 @@ impl AgentConnection for AcpV2Connection {
+             Ok(context) => context,
+             Err(error) => return Task::ready(Err(error)),
+         };
+-        // Updates for the new session are dropped until Zed opens it. Opening resumes it
+-        // with a replay, which sends its history and current state again.
+-        let response = Self::scoped_request(
+-            &self.connection,
+-            &self.dispatch_tx,
+-            acp::ForkSessionRequest::new(session_id, context.cwd)
+-                .cursor_id(cursor_id)
+-                .additional_directories(context.additional_directories)
+-                .mcp_servers(context.mcp_servers),
+-        );
+-        cx.foreground_executor()
+-            .spawn(async move { Ok(response.await?.session_id) })
++        let connection = self.connection.clone();
++        let dispatch_tx = self.dispatch_tx.clone();
++        self.with_project_mcp(&project, &work_dirs, cx, move |project_servers, cx| {
++            let mut context = context;
++            context.mcp_servers.extend(project_servers);
++            // Updates for the new session are dropped until Zed opens it. Opening resumes it
++            // with a replay, which sends its history and current state again.
++            let response = Self::scoped_request(
++                &connection,
++                &dispatch_tx,
++                acp::ForkSessionRequest::new(session_id, context.cwd)
++                    .cursor_id(cursor_id)
++                    .additional_directories(context.additional_directories)
++                    .mcp_servers(context.mcp_servers),
++            );
++            cx.foreground_executor()
++                .spawn(async move { Ok(response.await?.session_id) })
++        })
+     }
+ 
+     fn supports_close_session(&self) -> bool {
